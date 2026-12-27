@@ -11,6 +11,8 @@ use crate::task_error::TaskError;
 
 const ALLOWED_SYS_CRATES: &[&str] = &["aws-lc-sys", "linux-raw-sys"];
 
+const FIRST_PARTY_MITNC_CRATES: &[&str] = &["windlord", "dredge-ng", "lers-acme"];
+
 const ALWAYS_BANNED_CRATES: &[&str] = &[
     "openssl",
     "openssl-sys",
@@ -106,14 +108,8 @@ struct LintsTable {
 
 /// Returns the package names of all members belonging to this workspace.
 pub(crate) fn workspace_member_names() -> Result<Vec<String>, TaskError> {
-    let metadata_json = Step::cargo([
-        "metadata",
-        "--offline",
-        "--no-deps",
-        "--format-version",
-        "1",
-    ])
-    .output_stdout()?;
+    let metadata_json = Step::cargo(["metadata", "--locked", "--no-deps", "--format-version", "1"])
+        .output_stdout()?;
     let metadata: CargoMetadata =
         serde_json::from_str(&metadata_json).map_err(|source| TaskError::Json {
             context: "cargo metadata --no-deps",
@@ -155,6 +151,18 @@ pub(crate) fn verify_workspace_and_deps() -> Result<(), TaskError> {
         violations.push(
             "root Cargo.toml must set `[workspace.lints.rust] unsafe_code = \"forbid\"`".to_owned(),
         );
+    }
+
+    let license_path = root.join("LICENSE");
+    match fs::read_to_string(&license_path) {
+        Ok(text) if text.contains("MITNC-1.0") => {}
+        Ok(_) => violations.push("root LICENSE must remain MITNC-1.0".to_owned()),
+        Err(source) => {
+            return Err(TaskError::Io {
+                path: license_path,
+                source,
+            });
+        }
     }
 
     let packages_by_id: HashMap<&str, &MetadataPackage> = metadata
@@ -235,7 +243,7 @@ pub(crate) fn verify_workspace_and_deps() -> Result<(), TaskError> {
 fn detect_active_tree_packages(host_triple: &str) -> Result<HashSet<(String, String)>, TaskError> {
     let out = Step::cargo([
         "tree",
-        "--offline",
+        "--locked",
         "--prefix",
         "none",
         "--all-features",
@@ -265,7 +273,7 @@ fn detect_active_tree_packages(host_triple: &str) -> Result<HashSet<(String, Str
 fn load_target_metadata(host_triple: &str) -> Result<CargoMetadata, TaskError> {
     let metadata_json = Step::cargo([
         "metadata",
-        "--offline",
+        "--locked",
         "--format-version",
         "1",
         "--all-features",
@@ -338,7 +346,7 @@ fn check_workspace_member(
     root_forbids_unsafe: bool,
     violations: &mut Vec<String>,
 ) -> Result<(), TaskError> {
-    if pkg.publish.as_deref() != Some(&[]) {
+    if pkg.name != "cho" && pkg.publish.as_deref() != Some(&[]) {
         violations.push(format!(
             "workspace crate `{}` must set `publish = false`",
             pkg.name
@@ -449,7 +457,7 @@ fn check_active_package(
         ));
     }
 
-    if !is_workspace_member {
+    if !is_workspace_member && !FIRST_PARTY_MITNC_CRATES.contains(&pkg.name.as_str()) {
         match pkg.license.as_deref() {
             Some(expr) if is_spdx_allowed(expr, allowed_licenses) => {}
             Some(expr) => {

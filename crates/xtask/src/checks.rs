@@ -8,12 +8,10 @@ use crate::policy;
 use crate::step::{Step, report, workspace_root};
 use crate::task_error::TaskError;
 
-/// Builds pure-static `musl` `cho` binary (`--release --offline --locked --target <target>`)
-/// ready to pack into Hearthstone OS's read-only `rootfs.erofs`.
+/// Builds pure-static `musl` `cho` binary (`--release --locked --target <target>`).
 pub(crate) fn build_musl(target: &str, out_dir: Option<&Path>) -> Result<(), TaskError> {
     Step::cargo([
         "build",
-        "--offline",
         "--locked",
         "--release",
         "--target",
@@ -69,11 +67,11 @@ pub(crate) fn fmt(check: bool) -> Result<(), TaskError> {
     .run()
 }
 
-/// Runs `cargo clippy --offline --workspace --all-targets --all-features -- -D warnings`.
+/// Runs clippy across workspace targets/features and key `--no-default-features` slices.
 pub(crate) fn lint() -> Result<(), TaskError> {
     Step::cargo([
         "clippy",
-        "--offline",
+        "--locked",
         "--workspace",
         "--all-targets",
         "--all-features",
@@ -81,41 +79,52 @@ pub(crate) fn lint() -> Result<(), TaskError> {
         "-D",
         "warnings",
     ])
-    .run()
+    .run()?;
+
+    for slice in ["proto", "client", "storage", "raft", "server"] {
+        Step::cargo([
+            "clippy",
+            "--locked",
+            "-p",
+            "cho",
+            "--lib",
+            "--no-default-features",
+            "--features",
+            slice,
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .run()?;
+    }
+    Ok(())
 }
 
-/// Runs unit, integration, and doc tests across the workspace with `--offline`.
+/// Runs unit, integration, and doc tests across the workspace.
 pub(crate) fn test<S: AsRef<OsStr>>(extra_args: &[S]) -> Result<(), TaskError> {
     if Step::cargo(["nextest", "--version"]).succeeds_quietly() {
         Step::cargo([
             "nextest",
             "run",
-            "--offline",
+            "--locked",
             "--workspace",
             "--all-features",
         ])
         .args(extra_args)
         .run()?;
     } else {
-        Step::cargo(["test", "--offline", "--workspace", "--all-features"])
+        Step::cargo(["test", "--locked", "--workspace", "--all-features"])
             .args(extra_args)
             .run()?;
     }
-    Step::cargo([
-        "test",
-        "--offline",
-        "--workspace",
-        "--doc",
-        "--all-features",
-    ])
-    .run()
+    Step::cargo(["test", "--locked", "--workspace", "--doc", "--all-features"]).run()
 }
 
-/// Builds workspace documentation with `RUSTDOCFLAGS="-D warnings"` and `--offline`.
+/// Builds workspace documentation with `RUSTDOCFLAGS="-D warnings"`.
 pub(crate) fn doc() -> Result<(), TaskError> {
     Step::cargo([
         "doc",
-        "--offline",
+        "--locked",
         "--workspace",
         "--no-deps",
         "--all-features",
@@ -124,11 +133,12 @@ pub(crate) fn doc() -> Result<(), TaskError> {
     .run()
 }
 
-/// Verifies dependency, license, unsafe-code, and workspace policies, plus `cargo deny check`.
+/// Verifies dependency, license (`MITNC-1.0` + SPDX allowlist), unsafe-code, and workspace
+/// policies, plus optional `cargo deny check`.
 pub(crate) fn deny() -> Result<(), TaskError> {
     policy::verify_workspace_and_deps()?;
     if Step::cargo(["deny", "--version"]).succeeds_quietly() {
-        Step::cargo(["deny", "--offline", "check", "licenses", "bans", "sources"]).run()
+        Step::cargo(["deny", "--locked", "check", "licenses", "bans", "sources"]).run()
     } else {
         report(format_args!(
             "note: `cargo-deny` binary is not installed in PATH; metadata policy checks passed"

@@ -4,8 +4,8 @@ description = "Workspace automation, formatting, lint, test, doc, and policy che
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
-publish.workspace = true
+license-file.workspace = true
+publish = false
 
 [dependencies]
 clap.workspace = true

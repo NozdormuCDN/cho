@@ -1,0 +1,33 @@
+//! Standalone pure-Rust `etcd v3`-compatible distributed consensus store powered by `windlord`
+//! QUIC (`SSCP-PROB`) WAN replication, three-tier storage (`RegionWal` + `S3-FIFO` + `redb` MVCC),
+//! and `aws-lc-rs` `AES-256-GCM` envelope encryption.
+//!
+//! Feature flags:
+//! - `proto`: canonical MVCC/RPC types, zero-`protoc` `etcd v3` Protobuf wire codec, gRPC framing,
+//!   and `postcard` fast-path framing.
+//! - `client`: async Unix Domain Socket and mTLS HTTP/2 `postcard` fast-path client.
+//! - `storage`: three-tier storage engine (`RegionWal`, `ShardedS3Fifo`, `RedbMvccEngine`) and
+//!   `windlord::prob` NVMe congestion controller.
+//! - `raft`: Raft consensus engine, linearizable `ReadIndex`, zero-gap `WatchHub`, and native
+//!   `:2380` QUIC peer transport backed by `windlord::quinn`.
+//! - `server`: node lifecycle handle, `:2379` `etcd v3` mTLS gRPC server, and UDS fast-path server.
+//! - `cli`: `cho` daemon & `cho ctl` command-line binary.
+//! - `mimalloc`: `mimalloc` global allocator for the `cho` binary.
+
+#[cfg(feature = "proto")]
+pub mod proto;
+
+#[cfg(feature = "storage")]
+pub mod storage;
+
+#[cfg(feature = "raft")]
+pub mod raft;
+
+#[cfg(feature = "client")]
+pub mod client;
+
+#[cfg(feature = "server")]
+pub mod server;
+
+#[cfg(feature = "server")]
+pub use server::{ChoDaemonToml, ChoError, ChoNodeConfig, ChoNodeHandle, ChoTlsConfig, start_node};
