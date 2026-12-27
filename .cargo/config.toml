@@ -1,0 +1,3 @@
+# `cargo xtask <task>` runs the workspace formatting, lint, test, doc, and policy checks.
+[alias]
+xtask = "run --package xtask --"

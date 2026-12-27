@@ -1,0 +1,10 @@
+/target/
+*.sock
+*.db
+*.wal
+*.redb
+*.kek
+*.token
+*.key
+*.pem
+.DS_Store

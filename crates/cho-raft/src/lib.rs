@@ -1,0 +1,150 @@
+//! Pure-Rust Raft consensus engine, linearizable `ReadIndex`, zero-gap `WatchHub`, and `:2380`
+//! mTLS HTTP/2 peer transport (`TCP_NOTSENT_LOWAT = 32 KiB`, optional `sscp_prob`, and
+//! `BudgetPacer`-paced `InstallSnapshot`) for `cho`.
+
+pub mod node;
+pub mod tls;
+pub mod transport;
+pub mod types;
+pub mod watch;
+
+pub use node::RaftNode;
+pub use tls::{
+    PEER_TCP_NOTSENT_LOWAT_BYTES, build_mtls_client_config, build_mtls_server_config,
+    configure_peer_tcp_socket, parse_cert_chain, parse_private_key,
+};
+pub use transport::{PEER_RPC_PATH, PeerClient, spawn_peer_server};
+pub use types::{
+    AppendEntriesReq, AppendEntriesResp, AppliedOutcome, PeerRpcRequest, PeerRpcResponse,
+    RaftCommand, RaftConfig, RaftError, RaftRole, RaftTlsMaterial, ReplicatedEntry,
+    SnapshotChunkReq, SnapshotChunkResp, VoteReq, VoteResp,
+};
+pub use watch::{WatchHub, WatchSubscription};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use cho_proto::{
+        ChoFastRequest, ChoFastResponse, PutRequest, RangeRequest, WatchCreateRequest,
+        prefix_range_end,
+    };
+    use cho_storage::{ChoCongestionController, MvccConfig, RedbMvccEngine, RegionWal};
+    use rcgen::{
+        BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
+    };
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    fn test_tls_material() -> RaftTlsMaterial {
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = CertificateParams::new(vec!["cho-raft-ca".to_owned()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_cert = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+
+        RaftTlsMaterial {
+            ca_pem: ca_cert.pem().into_bytes(),
+            cert_pem: leaf_cert.pem().into_bytes(),
+            key_pem: Zeroizing::new(leaf_key.serialize_pem().into_bytes()),
+        }
+    }
+
+    #[tokio::test]
+    async fn single_node_instant_quorum_read_index_and_watch_hub_dedup() {
+        let tmp = tempdir().unwrap();
+        let cong = Arc::new(ChoCongestionController::default());
+        let wal = Arc::new(
+            RegionWal::open(tmp.path().join("wal"), 64 * 1024, Arc::clone(&cong)).unwrap(),
+        );
+        let mvcc = Arc::new(
+            RedbMvccEngine::open(
+                MvccConfig::new(tmp.path().join("mvcc.redb"), 42),
+                Arc::clone(&cong),
+            )
+            .unwrap(),
+        );
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let tls = test_tls_material();
+
+        let cfg = RaftConfig {
+            node_id: 1,
+            node_name: "cho-single".to_owned(),
+            cluster_id: 42,
+            advertise_peer_urls: vec![format!("https://{peer_addr}")],
+            advertise_client_urls: vec!["https://127.0.0.1:2379".to_owned()],
+            watch_broadcast_capacity: 4,
+            ..RaftConfig::default()
+        };
+
+        let node = RaftNode::start(cfg, wal, mvcc, cong, &tls, peer_listener).unwrap();
+        assert_eq!(node.role(), RaftRole::Leader);
+
+        for i in 1..=3u64 {
+            let resp = node
+                .execute_fast(
+                    ChoFastRequest::Put(PutRequest::new(
+                        format!("/k/{i}").into_bytes(),
+                        format!("v-{i}").into_bytes(),
+                    )),
+                    false,
+                )
+                .await;
+            assert!(matches!(resp, ChoFastResponse::Put(_)));
+        }
+
+        // Subscribe Watch starting from historical revision 2 while writing revision 5 concurrently.
+        let mut sub = node.subscribe_watch_live(WatchCreateRequest {
+            key: b"/k/".to_vec(),
+            range_end: prefix_range_end(b"/k/"),
+            start_revision: 2,
+            progress_notify: false,
+            prev_kv: true,
+            watch_id: 7,
+        });
+        let created = tokio::time::timeout(Duration::from_secs(1), sub.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(created.created);
+
+        let _ = node
+            .execute_fast(
+                ChoFastRequest::Put(PutRequest::new(b"/k/4".to_vec(), b"v-4".to_vec())),
+                false,
+            )
+            .await;
+
+        let mut revs = Vec::new();
+        while revs.len() < 4 {
+            let item = tokio::time::timeout(Duration::from_secs(1), sub.rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            for ev in item.events {
+                revs.push(ev.kv.mod_revision);
+            }
+        }
+        assert_eq!(revs, vec![2, 3, 4, 5]);
+
+        // Verify linearizable ReadIndex (`serializable: false`) returns all 4 keys.
+        let range = node
+            .linearizable_or_serializable_range(RangeRequest::prefix(b"/k/".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(range.count, 4);
+
+        node.shutdown().await.unwrap();
+    }
+}

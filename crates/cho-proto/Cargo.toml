@@ -1,0 +1,19 @@
+[package]
+name = "cho-proto"
+description = "Canonical MVCC/RPC types, zero-protoc etcd v3 Protobuf wire codec, gRPC framing, and postcard fast-path framing for cho."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

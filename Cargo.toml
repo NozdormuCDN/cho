@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/xtask",
+    "crates/cho-proto",
+    "crates/cho-storage",
+    "crates/cho-raft",
+    "crates/cho-client",
+    "crates/cho",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.0"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Sibling Layer 0 fixed-point congestion control crate
+windlord-prob = { path = "../windlord/crates/windlord-prob", default-features = false }
+
+# Workspace crates
+cho-proto = { path = "crates/cho-proto" }
+cho-storage = { path = "crates/cho-storage" }
+cho-raft = { path = "crates/cho-raft" }
+cho-client = { path = "crates/cho-client" }
+cho = { path = "crates/cho" }
+
+# Serialization, framing, and safety primitives
+bytes = "1.12"
+crc32fast = "1.5"
+postcard = { version = "1.1", features = ["use-std"] }
+secrecy = { version = "0.10.3", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+toml = "1.2"
+zeroize = { version = "1.9", features = ["derive"] }
+
+# Native cryptography & mTLS (aws-lc-rs exclusive)
+aws-lc-rs = "1.19"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
+
+# Runtime, HTTP/2, socket tuning, CLI & embedded storage
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
+http = "1.4"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", default-features = false, features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["http1", "http2", "server", "server-auto", "server-graceful", "tokio"] }
+mimalloc = "0.1.52"
+parking_lot = "0.12"
+redb = "4.4"
+socket2 = { version = "0.6", features = ["all"] }
+tempfile = "3.27"
+tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time", "fs"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
+url = { version = "2.5.9", features = ["serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
