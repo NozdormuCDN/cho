@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 aws-lc-rs.workspace = true
 bytes.workspace = true
@@ -20,7 +24,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-mimalloc.workspace = true
+mimalloc = { workspace = true, optional = true }
 parking_lot.workspace = true
 postcard.workspace = true
 rustls.workspace = true

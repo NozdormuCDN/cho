@@ -145,7 +145,7 @@ flowchart TB
 | **`crates/cho-storage`** | `lib` | `#![forbid(unsafe_code)]` | 三层存储引擎（`RegionWal`、`ShardedS3Fifo` + `RangeSingleflight`、`RedbMvccEngine` `AES-256-GCM`）与 `ChoCongestionController`（`windlord-prob`） |
 | **`crates/cho-raft`** | `lib` | `#![forbid(unsafe_code)]` | 单机直通与 3/5 节点 HA Raft 共识内核（`PreVote`、`Learner`、`ReadIndex`、Leader `ExpireLease`、零间隙 `WatchHub`、`:2380` mTLS Peer 传输） |
 | **`crates/cho-client`** | `lib` | `#![forbid(unsafe_code)]` | 高性能异步 Rust 客户端：支持 `/run/cho/cho.sock` UDS `postcard` 优先连接、多 HTTPS 端点故障切换与自动 Leader 跟随 |
-| **`crates/cho`** | `bin` + `lib` | `#![forbid(unsafe_code)]` | 守护进程与运维 CLI（`cho daemon` + `cho ctl`），同时承载 `:2379` `etcd v3` mTLS gRPC 网关、UDS 服务与 `Hearthstone OS` `/hearth/state/cho` 路径约定 |
+| **`crates/cho`** | `bin` + `lib` | `#![forbid(unsafe_code)]` | 守护进程与运维 CLI（`cho daemon` + `cho ctl`，默认开启 `mimalloc` 全局分配器 `default = ["mimalloc"]`），承载 `:2379` `etcd v3` mTLS gRPC 网关、UDS 服务与 `Hearthstone OS` `/hearth/state/cho` 路径约定 |
 | **`crates/xtask`** | `bin` | `#![forbid(unsafe_code)]` | 自动化构建与质量门禁编排（`fmt`、`lint`、`test`、`doc`、`deny`、`ci`） |
 
 ---

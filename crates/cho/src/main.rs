@@ -10,10 +10,10 @@ use cho::{ChoDaemonToml, ChoError, ChoNodeHandle};
 use cho_client::ChoClient;
 use cho_proto::{DeleteRangeRequest, PutRequest, RangeRequest, WatchEventKind, prefix_range_end};
 use clap::{Args, Parser, Subcommand};
-use mimalloc::MiMalloc;
 
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Debug, Parser)]
 #[command(
