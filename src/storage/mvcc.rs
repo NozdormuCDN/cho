@@ -11,7 +11,7 @@ use crate::proto::{
     KeyValue, LeaseGrantResponse, LeaseRevokeResponse, PutRequest, PutResponse, ResponseHeader,
     WatchCreateRequest, WatchEvent, WatchEventKind,
 };
-use crate::storage::{ChoCongestionController, RangeSingleflight, ShardedS3Fifo, StorageError};
+use crate::storage::{ChoCongestionController, ShardedS3Fifo, StorageError};
 use image::Images;
 pub(crate) use index::Root;
 use index::{Change, Version};
@@ -240,7 +240,6 @@ pub struct MvccEngine {
     current_revision: AtomicU64,
     cipher: Arc<ValueCipher>,
     cache: Option<Arc<ShardedS3Fifo>>,
-    singleflight: RangeSingleflight,
     path: PathBuf,
     images: Mutex<Images>,
     segment_bytes: AtomicU64,
@@ -326,7 +325,6 @@ impl MvccEngine {
                     cfg.l1_max_entries,
                 ))
             }),
-            singleflight: RangeSingleflight::new(),
             path: cfg.db_path,
             segment_bytes: AtomicU64::new(images.bytes()),
             images: Mutex::new(images),

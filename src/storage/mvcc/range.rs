@@ -5,9 +5,54 @@ use super::{
 use crate::proto::{
     KeyValue, RangeOptions, RangeRequest, RangeResponse, ResponseHeader, SortOrder, SortTarget,
 };
-use crate::storage::{RangeFlightKey, StorageError};
+use crate::storage::{RangeFlightKey, RangeSingleflight, StorageError};
+use parking_lot::RwLock;
+use std::collections::VecDeque;
 use std::ops::Bound;
 use std::sync::Arc;
+
+const MAX_TOTALS: usize = 16;
+const MAX_BOUND_BYTES: usize = 4096;
+
+struct RangeTotal {
+    revision: u64,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    count: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Scans {
+    singleflight: RangeSingleflight,
+    totals: RwLock<VecDeque<RangeTotal>>,
+}
+
+impl Scans {
+    fn count(&self, revision: u64, start: &[u8], end: &[u8]) -> Option<u64> {
+        self.totals
+            .read()
+            .iter()
+            .rev()
+            .find(|t| t.revision == revision && t.start == start && t.end == end)
+            .map(|t| t.count)
+    }
+
+    fn remember(&self, revision: u64, start: &[u8], end: &[u8], count: u64) {
+        if start.len() + end.len() > MAX_BOUND_BYTES || self.count(revision, start, end).is_some() {
+            return;
+        }
+        let mut totals = self.totals.write();
+        if totals.len() == MAX_TOTALS {
+            totals.pop_front();
+        }
+        totals.push_back(RangeTotal {
+            revision,
+            start: start.to_vec(),
+            end: end.to_vec(),
+            count,
+        });
+    }
+}
 
 impl RangeOptions {
     fn matches(self, create: u64, modified: u64) -> bool {
@@ -208,7 +253,8 @@ impl MvccEngine {
         let target = root.meta.resolve_revision(req.revision, head)?;
         let target = if target == head { 0 } else { target };
         let flight_key = RangeFlightKey::from_request(&req, head);
-        let mut response = self
+        let mut response = root
+            .scans
             .singleflight
             .execute(flight_key, || async {
                 root.scan(&self.cipher, &req, target, ResponseHeader::default())
@@ -225,7 +271,7 @@ impl Root {
         key: &[u8],
         end: &[u8],
         revision: u64,
-        mut visitor: impl FnMut(&Arc<Version>) -> Result<(), StorageError>,
+        mut visitor: impl FnMut(&Arc<Version>) -> Result<bool, StorageError>,
     ) -> Result<(), StorageError> {
         if end.is_empty() {
             if let Some(row) = self.get(key, revision) {
@@ -244,17 +290,21 @@ impl Root {
         };
         let mut accept = |row: &Arc<Version>| {
             if row.meta.version == 0 {
-                return Ok(());
+                return Ok(false);
             }
             visitor(row)
         };
         if revision == 0 || revision > self.meta.current_revision {
             for (_, row, _, _) in self.keys.range((lower, upper)) {
-                accept(row)?;
+                if accept(row)? {
+                    break;
+                }
             }
         } else {
             for (_, row, _, _) in self.keys.scan_at_ts((lower, upper), revision) {
-                accept(row)?;
+                if accept(row)? {
+                    break;
+                }
             }
         }
         Ok(())
@@ -268,14 +318,31 @@ impl Root {
         header: ResponseHeader,
     ) -> Result<RangeResponse, StorageError> {
         let mut page = Page::new(req, header);
+        let revision = self.meta.current_revision;
+        let cacheable =
+            target == 0 && !req.range_end.is_empty() && (req.count_only || req.limit > 0);
+        let known = if cacheable {
+            self.scans.count(revision, &req.key, &req.range_end)
+        } else {
+            None
+        };
+        if let Some(count) = known
+            && (req.count_only || count == 0)
+        {
+            page.response.count = count;
+            return Ok(page.response);
+        }
         self.visit(&req.key, &req.range_end, target, |row| {
             if page.wants(row.meta.create_revision, row.meta.mod_revision) {
                 page.response
                     .kvs
                     .push(row.project(cipher, page.needs_value())?);
             }
-            Ok(())
+            Ok(known.is_some() && page.response.more)
         })?;
+        if let Some(count) = known {
+            page.response.count = count;
+        }
         let deferred = page.defer_values;
         let mut response = page.finish();
         if deferred {
@@ -284,6 +351,26 @@ impl Root {
                     StorageError::Integrity("missing selected version".to_owned())
                 })?;
                 *kv = version.project(cipher, true)?;
+            }
+        }
+        if cacheable {
+            if known.is_none() {
+                self.scans
+                    .remember(revision, &req.key, &req.range_end, response.count);
+            }
+            if response.more
+                && req.options == RangeOptions::default()
+                && let Some(last) = response.kvs.last()
+                && last.key.len() + req.range_end.len() < MAX_BOUND_BYTES
+            {
+                let mut next = last.key.clone();
+                next.push(0);
+                self.scans.remember(
+                    revision,
+                    &next,
+                    &req.range_end,
+                    response.count - response.kvs.len() as u64,
+                );
             }
         }
         Ok(response)
@@ -299,7 +386,7 @@ impl Root {
         let mut previous = Vec::new();
         self.visit(&req.key, &req.range_end, 0, |row| {
             previous.push(row.clone());
-            Ok(())
+            Ok(false)
         })?;
         let mut response = DeleteRangeResponse {
             deleted: previous.len() as u64,
@@ -326,6 +413,95 @@ mod tests {
     use crate::storage::{EncryptMode, MvccConfig};
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn exact_page_totals_follow_the_pinned_image_and_binary_cursor() {
+        let dir = tempdir().unwrap();
+        let open = |name: &str| {
+            MvccEngine::open(MvccConfig::new(dir.path().join(name), 42), Arc::default()).unwrap()
+        };
+        let db = open("db");
+        let other = open("peer");
+        for (i, key) in [vec![1], vec![1, 0], vec![1, 0, 0], vec![2]]
+            .into_iter()
+            .enumerate()
+        {
+            db.apply_put(i as u64 + 1, 1, 1, &PutRequest::new(key, vec![1]))
+                .unwrap();
+            other
+                .apply_put(i as u64 + 10, 1, 1, &PutRequest::new(vec![1], vec![2]))
+                .unwrap();
+        }
+        let req = RangeRequest {
+            key: vec![1],
+            range_end: vec![0],
+            limit: 1,
+            ..Default::default()
+        };
+        let pinned = db.root.read().clone();
+        assert_eq!(
+            db.range_coalesced(req.clone(), 1, 1).await.unwrap().count,
+            4
+        );
+        assert_eq!(pinned.scans.count(5, &[1], &[0]), Some(4));
+        assert_eq!(pinned.scans.count(5, &[1, 0], &[0]), Some(3));
+        let mut filtered = req.clone();
+        filtered.options.min_mod_revision = 5;
+        let page = db.range(&filtered, 1, 1).unwrap();
+        assert_eq!(
+            (page.count, page.more, page.kvs[0].key.as_slice()),
+            (4, false, [2].as_slice())
+        );
+        let mut cursor = req.clone();
+        cursor.key.push(0);
+        let page = db.range(&cursor, 1, 1).unwrap();
+        assert_eq!(
+            (page.count, page.more, page.kvs[0].key.as_slice()),
+            (3, true, [1, 0].as_slice())
+        );
+        assert_eq!(
+            db.range(
+                &RangeRequest {
+                    revision: 3,
+                    ..req.clone()
+                },
+                1,
+                1
+            )
+            .unwrap()
+            .count,
+            2
+        );
+        db.install_snapshot(&other.export_snapshot().unwrap())
+            .unwrap();
+        assert_eq!(
+            db.range_coalesced(req.clone(), 1, 1).await.unwrap().count,
+            1
+        );
+        assert_eq!(
+            pinned
+                .scan(db.cipher(), &req, 0, ResponseHeader::default())
+                .unwrap()
+                .count,
+            4
+        );
+        db.apply_delete_range(14, 1, 1, &DeleteRangeRequest::point(vec![1]))
+            .unwrap();
+        assert_eq!(db.range(&req, 1, 1).unwrap().count, 0);
+        db.apply_put(15, 1, 1, &PutRequest::new(vec![1], vec![3]))
+            .unwrap();
+        let count = db
+            .range(
+                &RangeRequest {
+                    count_only: true,
+                    ..req
+                },
+                1,
+                1,
+            )
+            .unwrap();
+        assert_eq!((count.count, count.kvs.len(), count.more), (1, 0, false));
+    }
 
     #[test]
     fn range_only_opens_values_required_for_ordering_or_projection() {

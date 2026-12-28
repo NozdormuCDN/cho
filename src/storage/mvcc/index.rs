@@ -105,6 +105,7 @@ impl Change {
 pub(crate) struct Root {
     pub(super) meta: PersistedMeta,
     pub(super) members: Arc<Membership>,
+    pub(super) scans: Arc<super::range::Scans>,
     pub(super) leases: Arc<BTreeMap<i64, Arc<StoredLease>>>,
     pub(super) keys: Tree<VariableSizeKey, Arc<Version>>,
     pub(super) revisions: Tree<FixedSizeKey<8>, CommittedWatchBatch>,
