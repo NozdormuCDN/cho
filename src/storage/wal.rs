@@ -30,6 +30,7 @@ const RECORD_LOG_ENTRY: u8 = 1;
 const RECORD_HARD_STATE: u8 = 2;
 const RECORD_TRUNCATE_FROM: u8 = 3;
 const RECORD_SEALED_ENTRY: u8 = 4;
+const INITIALIZE_BYTES: u64 = 1 << 20;
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -785,9 +786,16 @@ impl RegionWal {
         let file = Arc::clone(&seg.file);
         let path = seg.path.clone();
         let base_offset = w.active_offset;
-        let bytes_u32 = u32::try_from(buf_len).unwrap_or(u32::MAX);
-
+        let log_end = base_offset + buf_len;
         let started = Instant::now();
+        if log_end > base_offset.next_multiple_of(INITIALIZE_BYTES) {
+            let extent = log_end
+                .next_multiple_of(INITIALIZE_BYTES)
+                .min(self.segment_size_bytes);
+            let padding = usize::try_from(extent.saturating_sub(log_end)).unwrap_or(0);
+            w.write_buf.resize(w.write_buf.len() + padding, 0);
+        }
+        let bytes_u32 = u32::try_from(w.write_buf.len()).unwrap_or(u32::MAX);
         let write =
             || write_all_at(&file, &w.write_buf, base_offset).and_then(|()| file.sync_data());
         #[cfg(test)]
@@ -829,7 +837,7 @@ impl RegionWal {
             }
         }
 
-        w.active_offset = base_offset + buf_len;
+        w.active_offset = log_end;
         w.write_buf.clear();
         Ok(())
     }
@@ -1118,6 +1126,42 @@ mod tests {
                 .map(|i| LogId::new_term_index(3, i)),
             purged: None,
         }
+    }
+
+    #[test]
+    fn wal_initializes_bounded_extents_without_advancing_the_append_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let window = 1 << 20;
+        let size = window + 8192;
+        let open = || RegionWal::open(dir.path(), size, Arc::default()).unwrap();
+        let wal = open();
+        let path = segment_path(dir.path(), 1);
+        let file = File::options().write(true).open(&path).unwrap();
+        for end in [window, size] {
+            write_all_at(&file, &[1], end as u64 - 1).unwrap();
+        }
+        wal.append_and_sync(&[entry(1)], Some(state(1))).unwrap();
+        let first = fs::read(&path).unwrap();
+        assert_eq!((first[window - 1], first[size - 1]), (0, 1));
+        assert!(wal.writer.lock().active_offset < 4096);
+        let mut second = entry(2);
+        second.payload.resize(window, 7);
+        wal.append_and_sync(std::slice::from_ref(&second), Some(state(2)))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap()[size - 1], 0);
+        let end = wal.writer.lock().active_offset;
+        drop(wal);
+        let wal = open();
+        assert_eq!(wal.writer.lock().active_offset, end);
+        wal.append_and_sync(&[entry(3), entry(4), entry(5)], Some(state(5)))
+            .unwrap();
+        drop(wal);
+        let wal = open();
+        assert_eq!(
+            wal.read_range(1, 5, size * 2).unwrap(),
+            [entry(1), second, entry(3), entry(4), entry(5)]
+        );
+        assert_eq!(wal.hard_state(), state(5));
     }
 
     #[test]
