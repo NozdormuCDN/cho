@@ -154,7 +154,7 @@ repository = "https://github.com/NozdormuCDN/cho"
 
 [workspace.dependencies]
 # Layer-0 fixed-point congestion control & QUIC SSCP-PROB adapter (MITNC-1.0)
-windlord = { version = "0.1.1", default-features = false }
+windlord = { version = "0.2.0", default-features = false }
 
 # Serialization, framing, and safety primitives
 bytes = "1.12"

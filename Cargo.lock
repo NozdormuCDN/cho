@@ -1824,9 +1824,9 @@ dependencies = [
 
 [[package]]
 name = "windlord"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1973f3e323f60a342c6653f0d70d1c1ce0f896962b084466d5643f598bcf3375"
+checksum = "9d6d089474b5418b4236f571b4e7a113890cdc2cf1c93abc1d0ee904a707b686"
 dependencies = [
  "quinn-proto",
  "serde",
