@@ -45,7 +45,7 @@ impl WatchHub {
 
     /// Signals all active watcher background tasks to terminate immediately on node shutdown.
     pub fn close_all(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
     }
 
     /// Publishes a newly applied [`CommittedWatchBatch`] to all live watchers.
@@ -94,6 +94,9 @@ impl WatchHub {
         let hub = Arc::clone(self);
 
         tokio::spawn(async move {
+            if *shutdown_rx.borrow() {
+                return;
+            }
             let make_hdr = |rev: u64| ResponseHeader {
                 cluster_id: hub.mvcc.cluster_id(),
                 member_id,

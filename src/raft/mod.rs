@@ -61,6 +61,31 @@ mod tests {
         }
     }
 
+    pub(super) fn single_node(dir: &tempfile::TempDir) -> Arc<RaftNode> {
+        let congestion = Arc::new(ChoCongestionController::default());
+        let wal =
+            Arc::new(RegionWal::open(dir.path().join("wal"), 4096, congestion.clone()).unwrap());
+        let db = Arc::new(
+            RedbMvccEngine::open(
+                MvccConfig::new(dir.path().join("db"), 42),
+                congestion.clone(),
+            )
+            .unwrap(),
+        );
+        RaftNode::start(
+            RaftConfig {
+                cluster_id: 42,
+                ..RaftConfig::default()
+            },
+            wal,
+            db,
+            congestion,
+            &test_tls_material(),
+            bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn transaction_rejections_preserve_the_applied_prefix_and_epoch_one_replay() {
         use crate::proto::{ChoWireError, TxnOp, TxnRequest};

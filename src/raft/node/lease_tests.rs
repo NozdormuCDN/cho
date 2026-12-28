@@ -1,31 +1,6 @@
 use super::*;
 use crate::proto::PutRequest;
-use crate::raft::{bind_tuned_peer_udp_socket, tests::test_tls_material};
-use crate::storage::MvccConfig;
-
-fn single_node(dir: &tempfile::TempDir) -> Arc<RaftNode> {
-    let congestion = Arc::new(ChoCongestionController::default());
-    let wal = Arc::new(RegionWal::open(dir.path().join("wal"), 4096, congestion.clone()).unwrap());
-    let db = Arc::new(
-        RedbMvccEngine::open(
-            MvccConfig::new(dir.path().join("db"), 42),
-            congestion.clone(),
-        )
-        .unwrap(),
-    );
-    RaftNode::start(
-        RaftConfig {
-            cluster_id: 42,
-            ..RaftConfig::default()
-        },
-        wal,
-        db,
-        congestion,
-        &test_tls_material(),
-        bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
-    )
-    .unwrap()
-}
+use crate::raft::tests::single_node;
 
 async fn grant(node: &RaftNode, ttl: i64) {
     node.propose_command(RaftCommand::LeaseGrant { id: 71, ttl })

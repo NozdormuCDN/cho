@@ -15,7 +15,6 @@ use std::sync::Arc;
 use crate::raft::{RaftConfig, RaftNode};
 use crate::storage::{ChoCongestionController, MvccConfig, RedbMvccEngine, RegionWal};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 
 pub use checkpoint::{Checkpoint, probe_local};
 pub use config::{ChoDaemonToml, ChoError, ChoNodeConfig, ChoTlsConfig};
@@ -28,7 +27,6 @@ pub struct ChoNodeHandle {
     local_peer_addr: SocketAddr,
     unix_socket_path: Option<PathBuf>,
     raft: Arc<RaftNode>,
-    shutdown_tx: watch::Sender<bool>,
     server_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -112,7 +110,7 @@ impl ChoNodeHandle {
 
         let raft = RaftNode::start(raft_cfg, wal, mvcc, congestion, &raft_tls, peer_udp)?;
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown_rx = raft.shutdown_tx.subscribe();
         let mut server_tasks = Vec::with_capacity(2);
 
         let grpc_task = grpc_server::spawn_client_mtls_server(
@@ -134,7 +132,6 @@ impl ChoNodeHandle {
             local_peer_addr,
             unix_socket_path: config.unix_socket_path,
             raft,
-            shutdown_tx,
             server_tasks,
         })
     }
@@ -169,7 +166,7 @@ impl ChoNodeHandle {
     ///
     /// Returns [`ChoError`] if flushing WAL or `redb` fails.
     pub async fn shutdown(self) -> Result<(), ChoError> {
-        let _ = self.shutdown_tx.send(true);
+        self.raft.request_stop();
         for task in self.server_tasks {
             let _ = task.await;
         }

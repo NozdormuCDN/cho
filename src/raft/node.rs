@@ -6,7 +6,12 @@
 mod lease;
 #[cfg(test)]
 mod lease_tests;
+mod peer;
+mod persistence;
+#[cfg(test)]
+mod persistence_tests;
 mod proposal;
+mod replication;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -14,12 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot, watch};
 use windlord::quinn::ProbTelemetryCollector;
 
-use crate::proto::fast_rpc::{DEFAULT_MAX_FAST_FRAME_BYTES, FastFrameDecoder, encode_fast_frame};
 use crate::proto::{
     ChoFastRequest, ChoFastResponse, ChoWireError, ClusterMember, LeaseGrantRequest,
     LeaseKeepAliveRequest, LeaseKeepAliveResponse, LeaseTimeToLiveRequest, LeaseTimeToLiveResponse,
@@ -58,6 +61,7 @@ struct LeaseTimerEntry {
 
 #[derive(Debug)]
 struct RaftCore {
+    failure: Option<String>,
     role: RaftRole,
     current_term: u64,
     voted_for: Option<u64>,
@@ -97,6 +101,16 @@ impl RaftCore {
 
     fn quorum_size(&self) -> usize {
         (self.voters.len() / 2) + 1
+    }
+
+    fn same_voters(&self, local: u64, peers: &[(u64, Vec<String>)]) -> bool {
+        self.voters.contains_key(&local)
+            && self.voters.len() == peers.len() + 1
+            && peers.iter().all(|(id, urls)| {
+                self.voters
+                    .get(id)
+                    .is_some_and(|peer| peer.peer_urls == *urls)
+            })
     }
 
     fn next_election_timeout(&mut self, min_d: Duration, max_d: Duration) -> Duration {
@@ -144,6 +158,7 @@ pub struct RaftNode {
     watch_hub: Arc<WatchHub>,
     peer_client: Arc<PeerClient>,
     core: Mutex<RaftCore>,
+    apply_gate: Mutex<()>,
     proposal_queue: Mutex<VecDeque<QueuedProposal>>,
     proposal_flush_lock: tokio::sync::Mutex<()>,
     replicating_peers: Mutex<HashSet<u64>>,
@@ -154,7 +169,7 @@ pub struct RaftNode {
     apply_notify: Notify,
     applied_tx: watch::Sender<u64>,
     applied_rx: watch::Receiver<u64>,
-    shutdown_tx: watch::Sender<bool>,
+    pub(crate) shutdown_tx: watch::Sender<bool>,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     subtasks: Mutex<tokio::task::JoinSet<()>>,
 }
@@ -169,7 +184,7 @@ impl std::fmt::Debug for RaftNode {
 }
 
 impl RaftNode {
-    /// Starts a [`RaftNode`], replaying any uncommitted [`RegionWal`] entries into [`RedbMvccEngine`],
+    /// Starts a [`RaftNode`], replaying committed [`RegionWal`] entries into [`RedbMvccEngine`],
     /// binding the `:2380` native QUIC mTLS peer server (`windlord::quinn` `SSCP-PROB`) on
     /// `peer_udp_socket`, and launching consensus tasks.
     ///
@@ -196,10 +211,25 @@ impl RaftNode {
             cfg.watch_broadcast_capacity,
         ));
 
-        let hard_state = wal.hard_state();
+        let mut hard_state = wal.hard_state();
         let (persisted_applied, applied_term) = mvcc.applied_position();
-        if persisted_applied > 0 && wal.term_of(persisted_applied).is_none() {
+        if applied_term > hard_state.term
+            || wal
+                .term_of(persisted_applied)
+                .is_some_and(|term| term != applied_term)
+        {
+            return Err(
+                StorageError::Integrity("inconsistent Raft and MVCC terms".to_owned()).into(),
+            );
+        }
+        if persisted_applied > 0
+            && (wal.term_of(persisted_applied).is_none() || wal.term_of(1).is_none())
+        {
             wal.set_compacted_floor(persisted_applied, applied_term);
+        }
+        if persisted_applied > hard_state.commit_index {
+            hard_state.commit_index = persisted_applied;
+            wal.append_and_sync(&[], Some(hard_state))?;
         }
         let mut voters = BTreeMap::new();
         let mut learners = BTreeMap::new();
@@ -269,12 +299,13 @@ impl RaftNode {
             );
 
         let mut core = RaftCore {
+            failure: None,
             role: initial_role,
             current_term: hard_state.term,
             voted_for: hard_state.voted_for,
             leader_id: None,
             leader_client_urls: Vec::new(),
-            commit_index: hard_state.commit_index.max(persisted_applied),
+            commit_index: hard_state.commit_index,
             applied_index: persisted_applied,
             voters,
             learners,
@@ -305,6 +336,7 @@ impl RaftNode {
             watch_hub,
             peer_client,
             core: Mutex::new(core),
+            apply_gate: Mutex::new(()),
             proposal_queue: Mutex::new(VecDeque::new()),
             proposal_flush_lock: tokio::sync::Mutex::new(()),
             replicating_peers: Mutex::new(HashSet::new()),
@@ -351,14 +383,29 @@ impl RaftNode {
         Ok(node)
     }
 
+    #[doc = "Waits for Raft to stop accepting work, including after a fatal storage failure."]
+    pub async fn stopping(&self) {
+        let _ = self
+            .shutdown_tx
+            .subscribe()
+            .wait_for(|&closed| closed)
+            .await;
+    }
+
+    fn ensure_running(&self) -> Result<(), ChoWireError> {
+        if *self.shutdown_tx.borrow() {
+            return Err(ChoWireError::Unavailable("node stopping".to_owned()));
+        }
+        Ok(())
+    }
+
     /// Gracefully stops background Raft loops and flushes WAL + `redb` durable state.
     ///
     /// # Errors
     ///
     /// Returns [`RaftError`] if final storage flush fails.
     pub async fn shutdown(&self) -> Result<(), RaftError> {
-        self.shutdown_tx.send_replace(true);
-        self.watch_hub.close_all();
+        self.request_stop();
         self.apply_notify.notify_waiters();
         self.replicate_notify.notify_waiters();
         self.peer_client.close_all();
@@ -376,17 +423,17 @@ impl RaftNode {
         sub.abort_all();
         while sub.join_next().await.is_some() {}
         let _flush = self.proposal_flush_lock.lock().await;
-        self.proposal_queue.lock().clear();
         let state = {
-            let mut core = self.core.lock();
-            core.fail_all_waiters(&ChoWireError::Unavailable("node stopping".to_owned()));
-            WalHardState {
-                term: core.current_term,
-                voted_for: core.voted_for,
-                commit_index: core.commit_index,
+            let core = self.core.lock();
+            if let Some(error) = &core.failure {
+                return Err(StorageError::Integrity(error.clone()).into());
             }
+            core.hard_state()
         };
-        self.wal.append_and_sync(&[], Some(state))?;
+        self.wal.flush_and_sync()?;
+        if self.wal.hard_state() != state {
+            return Err(StorageError::Integrity("inconsistent Raft hard state".to_owned()).into());
+        }
         self.apply_committed_entries_once()?;
         if self.mvcc.applied_position().0 != state.commit_index {
             return Err(StorageError::Integrity("incomplete Raft checkpoint".to_owned()).into());
@@ -515,37 +562,30 @@ impl RaftNode {
     }
 
     fn try_fast_boot_single_node(&self) -> Result<(), RaftError> {
-        let is_single_voter = {
-            let c = self.core.lock();
-            c.voters.len() == 1 && c.voters.contains_key(&self.cfg.node_id) && c.learners.is_empty()
-        };
-        if !is_single_voter {
+        let mut core = self.core.lock();
+        let id = self.cfg.node_id;
+        if core.voters.len() != 1 || !core.voters.contains_key(&id) || !core.learners.is_empty() {
             return Ok(());
         }
-
-        let (last_idx, _) = self.wal.last_index_and_term();
-        let new_term = {
-            let mut c = self.core.lock();
-            let t = c.current_term.max(1);
-            c.current_term = t;
-            c.voted_for = Some(self.cfg.node_id);
-            c.role = RaftRole::Leader;
-            c.leader_id = Some(self.cfg.node_id);
-            c.leader_client_urls
-                .clone_from(&self.cfg.advertise_client_urls);
-            c.commit_index = last_idx;
-            self.term_atomic.store(t, Ordering::Release);
-            t
-        };
-        self.wal.append_and_sync(
-            &[],
-            Some(WalHardState {
-                term: new_term,
-                voted_for: Some(self.cfg.node_id),
-                commit_index: last_idx,
-            }),
-        )?;
-        self.apply_committed_entries_once()?;
+        let mut next = core.hard_state();
+        if self.wal.last_index_and_term().0 > next.commit_index {
+            self.wal.truncate_from(next.commit_index + 1)?;
+        }
+        if next.term == 0 || next.voted_for.is_some_and(|vote| vote != id) {
+            next.term += 1;
+        }
+        next.voted_for = Some(id);
+        if !self.persist(&mut core, &[], next) {
+            return Err(StorageError::Integrity(
+                "cannot persist single-voter leadership".to_owned(),
+            )
+            .into());
+        }
+        core.role = RaftRole::Leader;
+        core.leader_id = Some(id);
+        core.leader_client_urls
+            .clone_from(&self.cfg.advertise_client_urls);
+        core.match_index.insert(id, next.commit_index);
         Ok(())
     }
 
@@ -573,6 +613,7 @@ impl RaftNode {
         req: ChoFastRequest,
         forward_if_follower: bool,
     ) -> Result<ChoFastResponse, ChoWireError> {
+        self.ensure_running()?;
         match req {
             ChoFastRequest::Range(r) => {
                 if !r.serializable && !self.is_leader() {
@@ -771,6 +812,7 @@ impl RaftNode {
         self: &Arc<Self>,
         req: RangeRequest,
     ) -> Result<RangeResponse, ChoWireError> {
+        self.ensure_running()?;
         req.validate().map_err(|err| err.to_wire_error())?;
         if !req.serializable {
             let read_idx = self.confirm_read_index().await?;
@@ -790,6 +832,7 @@ impl RaftNode {
     /// Returns [`ChoWireError::NotLeader`] or [`ChoWireError::Unavailable`] if leadership cannot
     /// be confirmed.
     pub async fn confirm_read_index(self: &Arc<Self>) -> Result<u64, ChoWireError> {
+        self.ensure_running()?;
         let (term, read_idx) = {
             let c = self.core.lock();
             if c.role != RaftRole::Leader {
@@ -859,11 +902,7 @@ impl RaftNode {
                         let c = self.core.lock();
                         if c.role != RaftRole::Leader
                             || c.current_term != term
-                            || !c.voters.contains_key(&self.cfg.node_id)
-                            || c.voters.len() != peers.len() + 1
-                            || peers.iter().any(|(id, urls)| {
-                                c.voters.get(id).is_none_or(|peer| peer.peer_urls != *urls)
-                            })
+                            || !c.same_voters(self.cfg.node_id, &peers)
                         {
                             return Err(ChoWireError::Unavailable(
                                 "leadership changed during quorum confirmation".to_owned(),
@@ -888,19 +927,14 @@ impl RaftNode {
         if *rx.borrow_and_update() >= target_index {
             return Ok(());
         }
-        let wait_fut = async {
-            while rx.changed().await.is_ok() {
-                if *rx.borrow() >= target_index {
-                    return Ok(());
-                }
+        tokio::select! {
+            () = self.stopping() => self.ensure_running(),
+            waited = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&idx| idx >= target_index)) => {
+                waited.map_err(|_| ChoWireError::Unavailable("timeout waiting for state machine apply".to_owned()))?
+                    .map(|_| ())
+                    .map_err(|_| ChoWireError::Unavailable("node shutting down".to_owned()))
             }
-            Err(ChoWireError::Unavailable("node shutting down".to_owned()))
-        };
-        tokio::time::timeout(Duration::from_secs(5), wait_fut)
-            .await
-            .map_err(|_| {
-                ChoWireError::Unavailable("timeout waiting for state machine apply".to_owned())
-            })?
+        }
     }
 
     async fn handle_member_list(
@@ -1134,466 +1168,13 @@ impl RaftNode {
         }
     }
 
-    fn on_vote_req(&self, req: VoteReq) -> VoteResp {
-        let mut c = self.core.lock();
-        if req.term < c.current_term {
-            return VoteResp {
-                term: c.current_term,
-                vote_granted: false,
-            };
-        }
-
-        // Ongaro §9.6 PreVote leader-lease check: reject PreVote if we heard from a valid Leader
-        // within `election_timeout_min`!
-        if req.pre_vote
-            && let Some(last) = c.last_leader_contact
-            && last.elapsed() < self.cfg.election_timeout_min
-            && c.leader_id.is_some()
-            && c.leader_id != Some(req.candidate_id)
-        {
-            return VoteResp {
-                term: c.current_term,
-                vote_granted: false,
-            };
-        }
-
-        let mut persist_hs = false;
-        if !req.pre_vote && req.term > c.current_term {
-            c.current_term = req.term;
-            self.term_atomic.store(req.term, Ordering::Release);
-            c.voted_for = None;
-            c.leader_id = None;
-            if c.role != RaftRole::Learner {
-                c.role = RaftRole::Follower;
-            }
-            let err = ChoWireError::Unavailable("stepped down on higher Vote term".to_owned());
-            c.fail_all_waiters(&err);
-            persist_hs = true;
-        }
-
-        if c.role == RaftRole::Learner {
-            let cur_term = c.current_term;
-            let hs = WalHardState {
-                term: c.current_term,
-                voted_for: c.voted_for,
-                commit_index: c.commit_index,
-            };
-            drop(c);
-            if persist_hs {
-                let _ = self.wal.append_and_sync(&[], Some(hs));
-            }
-            return VoteResp {
-                term: cur_term,
-                vote_granted: false,
-            };
-        }
-
-        let (my_last_idx, my_last_term) = self.wal.last_index_and_term();
-        let up_to_date = (req.last_log_term, req.last_log_index) >= (my_last_term, my_last_idx);
-        let can_vote =
-            req.pre_vote || c.voted_for.is_none() || c.voted_for == Some(req.candidate_id);
-
-        let granted = up_to_date && can_vote;
-        if granted && !req.pre_vote {
-            c.voted_for = Some(req.candidate_id);
-            c.reset_election_deadline(self.cfg.election_timeout_min, self.cfg.election_timeout_max);
-            persist_hs = true;
-        }
-
-        let resp_term = c.current_term;
-        let hs = WalHardState {
-            term: c.current_term,
-            voted_for: c.voted_for,
-            commit_index: c.commit_index,
-        };
-        drop(c);
-        if persist_hs {
-            let _ = self.wal.append_and_sync(&[], Some(hs));
-        }
-        VoteResp {
-            term: resp_term,
-            vote_granted: granted,
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn on_append_entries(&self, req: &AppendEntriesReq) -> AppendEntriesResp {
-        let mut c = self.core.lock();
-        if req.term < c.current_term {
-            return AppendEntriesResp {
-                term: c.current_term,
-                success: false,
-                match_index: 0,
-                conflict_index: 0,
-                conflict_term: None,
-            };
-        }
-
-        let mut hs_dirty = false;
-        if req.term > c.current_term
-            || c.role == RaftRole::Candidate
-            || c.role == RaftRole::PreCandidate
-        {
-            if req.term > c.current_term {
-                c.current_term = req.term;
-                self.term_atomic.store(req.term, Ordering::Release);
-                c.voted_for = None;
-                hs_dirty = true;
-            }
-            if c.role != RaftRole::Learner {
-                c.role = RaftRole::Follower;
-            }
-            let err = ChoWireError::Unavailable("stepped down on AppendEntries".to_owned());
-            c.fail_all_waiters(&err);
-        }
-
-        c.leader_id = Some(req.leader_id);
-        if !req.leader_client_urls.is_empty() {
-            c.leader_client_urls.clone_from(&req.leader_client_urls);
-            if let Some(m) = c.voters.get_mut(&req.leader_id)
-                && m.client_urls.is_empty()
-            {
-                m.client_urls.clone_from(&req.leader_client_urls);
-            }
-        }
-        c.last_leader_contact = Some(Instant::now());
-        c.reset_election_deadline(self.cfg.election_timeout_min, self.cfg.election_timeout_max);
-
-        let (comp_idx, _) = self.wal.compacted_floor();
-        let (my_last_idx, _) = self.wal.last_index_and_term();
-
-        // Check log consistency at `prev_log_index`.
-        if req.prev_log_index > 0 && req.prev_log_index >= comp_idx {
-            let Some(local_prev_term) = self.wal.term_of(req.prev_log_index) else {
-                let cur_term = c.current_term;
-                let hs = WalHardState {
-                    term: c.current_term,
-                    voted_for: c.voted_for,
-                    commit_index: c.commit_index,
-                };
-                drop(c);
-                if hs_dirty {
-                    let _ = self.wal.append_and_sync(&[], Some(hs));
-                }
-                return AppendEntriesResp {
-                    term: cur_term,
-                    success: false,
-                    match_index: 0,
-                    conflict_index: my_last_idx + 1,
-                    conflict_term: None,
-                };
-            };
-            if local_prev_term != req.prev_log_term {
-                // Walk back to first index of `local_prev_term` for 1-RTT term backtracking.
-                let mut first_of_term = req.prev_log_index;
-                while first_of_term > comp_idx + 1 {
-                    if self.wal.term_of(first_of_term - 1) == Some(local_prev_term) {
-                        first_of_term -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                let cur_term = c.current_term;
-                let hs = WalHardState {
-                    term: c.current_term,
-                    voted_for: c.voted_for,
-                    commit_index: c.commit_index,
-                };
-                drop(c);
-                if hs_dirty {
-                    let _ = self.wal.append_and_sync(&[], Some(hs));
-                }
-                return AppendEntriesResp {
-                    term: cur_term,
-                    success: false,
-                    match_index: 0,
-                    conflict_index: first_of_term,
-                    conflict_term: Some(local_prev_term),
-                };
-            }
-        }
-
-        // Append any new or conflicting entries.
-        let mut to_append = Vec::new();
-        let mut truncate_at: Option<u64> = None;
-        for entry in &req.entries {
-            if entry.index <= comp_idx {
-                continue;
-            }
-            if let Some(existing_term) = self.wal.term_of(entry.index) {
-                if existing_term == entry.term {
-                    continue;
-                }
-                truncate_at = Some(entry.index);
-            }
-            to_append.push(WalLogEntry {
-                index: entry.index,
-                term: entry.term,
-                payload: entry.payload.clone(),
-            });
-        }
-
-        let new_last_idx = req
-            .entries
-            .last()
-            .map_or(req.prev_log_index, |e| e.index)
-            .max(comp_idx);
-
-        if req.leader_commit > c.commit_index {
-            let next_commit = req.leader_commit.min(new_last_idx.max(my_last_idx));
-            if next_commit > c.commit_index {
-                c.commit_index = next_commit;
-                hs_dirty = true;
-            }
-        }
-
-        let cur_term = c.current_term;
-        let should_wake_apply = c.commit_index > c.applied_index;
-        let hs = WalHardState {
-            term: c.current_term,
-            voted_for: c.voted_for,
-            commit_index: c.commit_index,
-        };
-        drop(c);
-
-        if let Some(trunc_idx) = truncate_at
-            && self.wal.truncate_from(trunc_idx).is_err()
-        {
-            return AppendEntriesResp {
-                term: cur_term,
-                success: false,
-                match_index: 0,
-                conflict_index: trunc_idx,
-                conflict_term: None,
-            };
-        }
-        if (!to_append.is_empty() || hs_dirty)
-            && self
-                .wal
-                .append_and_sync(&to_append, if hs_dirty { Some(hs) } else { None })
-                .is_err()
-        {
-            return AppendEntriesResp {
-                term: cur_term,
-                success: false,
-                match_index: 0,
-                conflict_index: req.prev_log_index + 1,
-                conflict_term: None,
-            };
-        }
-        if should_wake_apply {
-            self.apply_notify.notify_one();
-        }
-
-        AppendEntriesResp {
-            term: cur_term,
-            success: true,
-            match_index: new_last_idx,
-            conflict_index: 0,
-            conflict_term: None,
-        }
-    }
-
-    fn on_read_quorum_ping(
-        &self,
-        term: u64,
-        leader_id: u64,
-        read_seq: u64,
-        _leader_commit: u64,
-    ) -> PeerRpcResponse {
-        let mut c = self.core.lock();
-        if term < c.current_term {
-            return PeerRpcResponse::ReadQuorumAck {
-                term: c.current_term,
-                from_id: self.cfg.node_id,
-                read_seq,
-                ok: false,
-            };
-        }
-        if term > c.current_term {
-            c.current_term = term;
-            self.term_atomic.store(term, Ordering::Release);
-            c.voted_for = None;
-            if c.role != RaftRole::Learner {
-                c.role = RaftRole::Follower;
-            }
-        }
-        c.leader_id = Some(leader_id);
-        c.last_leader_contact = Some(Instant::now());
-        c.reset_election_deadline(self.cfg.election_timeout_min, self.cfg.election_timeout_max);
-        let resp_term = c.current_term;
-        PeerRpcResponse::ReadQuorumAck {
-            term: resp_term,
-            from_id: self.cfg.node_id,
-            read_seq,
-            ok: true,
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn on_install_snapshot_chunk(&self, req: &SnapshotChunkReq) -> SnapshotChunkResp {
-        let mut c = self.core.lock();
-        if req.term < c.current_term
-            || req.last_included_index < c.commit_index
-            || req.last_included_term > req.term
-        {
-            return SnapshotChunkResp {
-                term: c.current_term,
-                accepted: false,
-            };
-        }
-        if req.term > c.current_term {
-            c.current_term = req.term;
-            self.term_atomic.store(req.term, Ordering::Release);
-            c.voted_for = None;
-            if c.role != RaftRole::Learner {
-                c.role = RaftRole::Follower;
-            }
-        }
-        c.leader_id = Some(req.leader_id);
-        c.last_leader_contact = Some(Instant::now());
-        c.reset_election_deadline(self.cfg.election_timeout_min, self.cfg.election_timeout_max);
-
-        if req.offset == 0 {
-            c.incoming_snapshot = Some(IncomingSnapshot {
-                term: req.term,
-                last_included_index: req.last_included_index,
-                last_included_term: req.last_included_term,
-                buf: Vec::new(),
-            });
-        }
-
-        let Some(inc) = c.incoming_snapshot.as_mut() else {
-            return SnapshotChunkResp {
-                term: c.current_term,
-                accepted: false,
-            };
-        };
-        if inc.term != req.term
-            || inc.last_included_index != req.last_included_index
-            || inc.last_included_term != req.last_included_term
-            || inc.buf.len() as u64 != req.offset
-        {
-            c.incoming_snapshot = None;
-            return SnapshotChunkResp {
-                term: c.current_term,
-                accepted: false,
-            };
-        }
-        inc.buf.extend_from_slice(&req.data);
-
-        if !req.done {
-            return SnapshotChunkResp {
-                term: c.current_term,
-                accepted: true,
-            };
-        }
-
-        let Some(completed) = c.incoming_snapshot.take() else {
-            return SnapshotChunkResp {
-                term: c.current_term,
-                accepted: false,
-            };
-        };
-        let cur_term = c.current_term;
-        let voted_for = c.voted_for;
-        drop(c);
-
-        let Ok(snap_data) = postcard::from_bytes::<MvccSnapshotData>(&completed.buf) else {
-            return SnapshotChunkResp {
-                term: cur_term,
-                accepted: false,
-            };
-        };
-        if snap_data.last_included_index != completed.last_included_index
-            || snap_data.last_included_term != completed.last_included_term
-            || self.mvcc.install_snapshot(&snap_data).is_err()
-        {
-            return SnapshotChunkResp {
-                term: cur_term,
-                accepted: false,
-            };
-        }
-        if self
-            .wal
-            .append_and_sync(
-                &[],
-                Some(WalHardState {
-                    term: cur_term,
-                    voted_for,
-                    commit_index: completed.last_included_index,
-                }),
-            )
-            .is_err()
-        {
-            return SnapshotChunkResp {
-                term: cur_term,
-                accepted: false,
-            };
-        }
-        self.wal
-            .set_compacted_floor(completed.last_included_index, completed.last_included_term);
-        let _ = self.wal.purge_segments_up_to(completed.last_included_index);
-
-        {
-            let mut c2 = self.core.lock();
-            c2.restore_leases(snap_data.leases, completed.last_included_index);
-            c2.commit_index = c2.commit_index.max(completed.last_included_index);
-            c2.applied_index = c2.applied_index.max(completed.last_included_index);
-            if !snap_data.members.is_empty() {
-                c2.voters.clear();
-                c2.learners.clear();
-                for m in snap_data.members {
-                    if m.is_learner {
-                        c2.learners.insert(m.id, m);
-                    } else {
-                        c2.voters.insert(m.id, m);
-                    }
-                }
-                if c2.voters.contains_key(&self.cfg.node_id) && c2.role == RaftRole::Learner {
-                    c2.role = RaftRole::Follower;
-                }
-            }
-        }
-        let _ = self.applied_tx.send(completed.last_included_index);
-
-        SnapshotChunkResp {
-            term: cur_term,
-            accepted: true,
-        }
-    }
-
-    fn step_down_if_higher_term(&self, higher_term: u64) {
-        let hs_opt = {
-            let mut c = self.core.lock();
-            if higher_term <= c.current_term {
-                return;
-            }
-            c.current_term = higher_term;
-            self.term_atomic.store(higher_term, Ordering::Release);
-            c.voted_for = None;
-            c.leader_id = None;
-            if c.role != RaftRole::Learner {
-                c.role = RaftRole::Follower;
-            }
-            c.reset_election_deadline(self.cfg.election_timeout_min, self.cfg.election_timeout_max);
-            let err = ChoWireError::Unavailable("stepped down on higher peer term".to_owned());
-            c.fail_all_waiters(&err);
-            Some(WalHardState {
-                term: c.current_term,
-                voted_for: None,
-                commit_index: c.commit_index,
-            })
-        };
-        if let Some(hs) = hs_opt {
-            let _ = self.wal.append_and_sync(&[], Some(hs));
-        }
-    }
-
     async fn run_applier_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         loop {
             let notified = self.apply_notify.notified();
-            let _ = self.apply_committed_entries_once();
+            if let Err(error) = self.apply_committed_entries_once() {
+                self.halt(&mut self.core.lock(), error);
+                return;
+            }
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -1607,9 +1188,13 @@ impl RaftNode {
 
     #[allow(clippy::too_many_lines)]
     fn apply_committed_entries_once(&self) -> Result<(), RaftError> {
+        let _apply = self.apply_gate.lock();
         loop {
             let (next_idx, commit_idx) = {
                 let c = self.core.lock();
+                if let Some(error) = &c.failure {
+                    return Err(StorageError::Integrity(error.clone()).into());
+                }
                 if c.applied_index >= c.commit_index {
                     return Ok(());
                 }
@@ -1659,8 +1244,9 @@ impl RaftNode {
             if applied.saturating_sub(comp_floor) >= self.cfg.snapshot_threshold_entries {
                 let keep_tail = self.cfg.snapshot_threshold_entries / 2;
                 let purge_to = applied.saturating_sub(keep_tail);
-                if purge_to > comp_floor && self.mvcc.flush_durable().is_ok() {
-                    let _ = self.wal.purge_segments_up_to(purge_to);
+                if purge_to > comp_floor {
+                    self.mvcc.flush_durable()?;
+                    self.wal.purge_segments_up_to(purge_to)?;
                 }
             }
         }
@@ -1925,31 +1511,26 @@ impl RaftNode {
         }
 
         // Phase 2: Real Vote (increments `current_term` and persists `WalHardState`).
-        let (real_term, commit_idx) = {
+        let real_term = pre_term;
+        {
             let mut c = self.core.lock();
-            if c.role != RaftRole::PreCandidate && c.role != RaftRole::Follower {
+            if c.role != RaftRole::PreCandidate
+                || c.current_term >= pre_term
+                || !c.same_voters(self.cfg.node_id, &peers)
+            {
                 return;
             }
-            if c.current_term >= pre_term {
-                return;
-            }
-            c.current_term = pre_term;
-            self.term_atomic.store(pre_term, Ordering::Release);
-            c.voted_for = Some(self.cfg.node_id);
-            c.role = RaftRole::Candidate;
-            c.leader_id = None;
-            c.reset_election_deadline(self.cfg.election_timeout_min, self.cfg.election_timeout_max);
-            (c.current_term, c.commit_index)
-        };
-
-        let _ = self.wal.append_and_sync(
-            &[],
-            Some(WalHardState {
+            let next = WalHardState {
                 term: real_term,
                 voted_for: Some(self.cfg.node_id),
-                commit_index: commit_idx,
-            }),
-        );
+                commit_index: c.commit_index,
+            };
+            if !self.persist(&mut c, &[], next) {
+                return;
+            }
+            c.role = RaftRole::Candidate;
+            c.reset_election_deadline(self.cfg.election_timeout_min, self.cfg.election_timeout_max);
+        }
 
         let mut votes = 1usize;
         if votes < quorum {
@@ -1966,7 +1547,8 @@ impl RaftNode {
                 .cfg
                 .election_timeout_min
                 .max(Duration::from_millis(250));
-            for (_pid, urls) in peers {
+            for (_pid, urls) in &peers {
+                let urls = urls.clone();
                 let client = Arc::clone(&self.peer_client);
                 let req_c = vote_req.clone();
                 let timeout = self.peer_rpc_timeout(&urls, vote_floor);
@@ -1989,481 +1571,67 @@ impl RaftNode {
         }
 
         if votes >= quorum {
-            self.become_leader(real_term);
+            self.become_leader(real_term, &peers);
         }
     }
 
-    fn become_leader(&self, term: u64) {
+    fn become_leader(&self, term: u64, peers: &[(u64, Vec<String>)]) {
+        let mut c = self.core.lock();
+        if c.role != RaftRole::Candidate
+            || c.current_term != term
+            || !c.same_voters(self.cfg.node_id, peers)
+        {
+            return;
+        }
         let (last_idx, _) = self.wal.last_index_and_term();
-        let noop_entry = {
-            let mut c = self.core.lock();
-            if c.role != RaftRole::Candidate || c.current_term != term {
+        let noop_idx = last_idx + 1;
+        let payload = match postcard::to_stdvec(&RaftCommand::Noop) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                self.halt(&mut c, error);
                 return;
             }
-            c.role = RaftRole::Leader;
-            c.leader_id = Some(self.cfg.node_id);
-            c.leader_client_urls
-                .clone_from(&self.cfg.advertise_client_urls);
-            if let Some(me) = c.voters.get_mut(&self.cfg.node_id)
-                && !self.cfg.advertise_client_urls.is_empty()
-            {
-                me.client_urls.clone_from(&self.cfg.advertise_client_urls);
-            }
-
-            c.next_index.clear();
-            c.match_index.clear();
-            let all_ids: Vec<u64> = c.voters.keys().chain(c.learners.keys()).copied().collect();
-            for id in all_ids {
-                c.next_index.insert(id, last_idx + 1);
-                c.match_index.insert(id, 0);
-            }
-
-            // Grant every surviving lease a fresh full `granted_ttl` window upon Leader takeover
-            // (matching upstream etcd `lessor.Promote`).
-            let now = Instant::now();
-            for timer in c.leases.values_mut() {
-                let secs = u64::try_from(timer.granted_ttl.max(1)).unwrap_or(1);
-                timer.expires_at = now + Duration::from_secs(secs);
-                timer.closing = false;
-            }
-
-            let noop_idx = last_idx + 1;
-            c.match_index.insert(self.cfg.node_id, noop_idx);
-            if c.voters.len() == 1 && c.voters.contains_key(&self.cfg.node_id) {
-                c.commit_index = noop_idx;
-            }
-            let payload = postcard::to_stdvec(&RaftCommand::Noop).unwrap_or_default();
-            WalLogEntry {
-                index: noop_idx,
-                term,
-                payload,
-            }
         };
-
-        let _ = self.wal.append_and_sync(&[noop_entry], None);
-        self.apply_notify.notify_one();
-        self.replicate_notify.notify_waiters();
-    }
-
-    async fn run_replication_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
-        let mut hb = tokio::time::interval(self.cfg.heartbeat_interval);
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = hb.tick() => {
-                    if self.is_leader() {
-                        self.broadcast_replication_round();
-                    }
-                }
-                () = self.replicate_notify.notified() => {
-                    if self.is_leader() {
-                        self.broadcast_replication_round();
-                    }
-                }
-            }
-        }
-    }
-
-    fn broadcast_replication_round(self: &Arc<Self>) {
-        let (last_wal_idx, _) = self.wal.last_index_and_term();
-        let peers: Vec<(u64, Vec<String>, u64, u64, u64)> = {
-            let c = self.core.lock();
-            if c.role != RaftRole::Leader {
-                return;
-            }
-            let term = c.current_term;
-            let commit = c.commit_index;
-            c.voters
-                .values()
-                .chain(c.learners.values())
-                .filter(|m| m.id != self.cfg.node_id && !c.snapshot_inflight.contains(&m.id))
-                .map(|m| {
-                    let next_i = c.next_index.get(&m.id).copied().unwrap_or(1).max(1);
-                    (m.id, m.peer_urls.clone(), next_i, term, commit)
-                })
-                .collect()
-        };
-
-        let mut subs = self.subtasks.lock();
-        while subs.try_join_next().is_some() {}
-        if *self.shutdown_tx.borrow() {
-            return;
-        }
-        for (peer_id, peer_urls, next_idx, term, leader_commit) in peers {
-            let has_backlog = last_wal_idx >= next_idx;
-            let (comp_idx, _) = self.wal.compacted_floor();
-            let needs_snapshot = next_idx <= comp_idx;
-
-            if has_backlog || needs_snapshot {
-                // Only one pipelined replication stream per peer at a time; heartbeats still
-                // bypass it on independent QUIC bi-streams (zero HoL blocking).
-                if !self.replicating_peers.lock().insert(peer_id) {
-                    continue;
-                }
-                let node_c = Arc::clone(self);
-                subs.spawn(async move {
-                    node_c
-                        .replicate_peer_pipelined(peer_id, peer_urls, term)
-                        .await;
-                    node_c.replicating_peers.lock().remove(&peer_id);
-                });
-            } else {
-                // Lightweight empty heartbeat / commit_index advance on an independent QUIC stream.
-                let node_c = Arc::clone(self);
-                subs.spawn(async move {
-                    node_c
-                        .send_peer_heartbeat(peer_id, peer_urls, next_idx, term, leader_commit)
-                        .await;
-                });
-            }
-        }
-    }
-
-    async fn send_peer_heartbeat(
-        self: &Arc<Self>,
-        peer_id: u64,
-        peer_urls: Vec<String>,
-        next_idx: u64,
-        term: u64,
-        leader_commit: u64,
-    ) {
-        let prev_idx = next_idx.saturating_sub(1);
-        let prev_term = self.wal.term_of(prev_idx).unwrap_or(0);
-        let rpc = PeerRpcRequest::AppendEntries(AppendEntriesReq {
+        let entry = WalLogEntry {
+            index: noop_idx,
             term,
-            leader_id: self.cfg.node_id,
-            leader_client_urls: self.cfg.advertise_client_urls.clone(),
-            prev_log_index: prev_idx,
-            prev_log_term: prev_term,
-            entries: Vec::new(),
-            leader_commit,
-        });
-        let timeout = self.peer_rpc_timeout(&peer_urls, Duration::from_millis(500));
-        let Ok(PeerRpcResponse::AppendEntries(resp)) =
-            self.peer_client.send_rpc(&peer_urls, &rpc, timeout).await
-        else {
-            return;
+            payload,
         };
-        if resp.term > term {
-            self.step_down_if_higher_term(resp.term);
+        let mut next = c.hard_state();
+        if c.quorum_size() == 1 {
+            next.commit_index = noop_idx;
+        }
+        if !self.persist(&mut c, &[entry], next) {
             return;
         }
-        let need_followup = self.apply_append_entries_response(peer_id, prev_idx, term, resp);
-        if need_followup {
-            self.replicate_notify.notify_waiters();
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn replicate_peer_pipelined(
-        self: &Arc<Self>,
-        peer_id: u64,
-        peer_urls: Vec<String>,
-        term: u64,
-    ) {
-        let max_inflight = self.cfg.max_pipeline_inflight.max(1);
-
-        loop {
-            if *self.shutdown_tx.borrow() {
-                return;
-            }
-            let (next_idx, leader_commit) = {
-                let c = self.core.lock();
-                if c.role != RaftRole::Leader || c.current_term != term {
-                    return;
-                }
-                (
-                    c.next_index.get(&peer_id).copied().unwrap_or(1).max(1),
-                    c.commit_index,
-                )
-            };
-
-            let (comp_idx, _) = self.wal.compacted_floor();
-            if next_idx <= comp_idx {
-                self.send_snapshot_to_peer(peer_id, &peer_urls, term).await;
-                return;
-            }
-
-            let (last_wal_idx, _) = self.wal.last_index_and_term();
-            if last_wal_idx < next_idx {
-                return;
-            }
-
-            // Build up to `max_inflight` pipelined `AppendEntries` frames from WAL.
-            let mut frames: Vec<(u64, Bytes)> = Vec::with_capacity(max_inflight);
-            let mut cursor = next_idx;
-            for _ in 0..max_inflight {
-                if cursor > last_wal_idx {
-                    break;
-                }
-                let prev_idx = cursor.saturating_sub(1);
-                let prev_term = self.wal.term_of(prev_idx).unwrap_or(0);
-                let raw_entries = self
-                    .wal
-                    .read_range(cursor, PIPELINE_BATCH_MAX_ENTRIES, PIPELINE_BATCH_MAX_BYTES)
-                    .unwrap_or_default();
-                if raw_entries.is_empty() {
-                    break;
-                }
-                let batch_last = raw_entries.last().map_or(prev_idx, |e| e.index);
-                let entries: Vec<ReplicatedEntry> = raw_entries
-                    .into_iter()
-                    .map(|e| ReplicatedEntry {
-                        index: e.index,
-                        term: e.term,
-                        payload: e.payload,
-                    })
-                    .collect();
-                let rpc = PeerRpcRequest::AppendEntries(AppendEntriesReq {
-                    term,
-                    leader_id: self.cfg.node_id,
-                    leader_client_urls: self.cfg.advertise_client_urls.clone(),
-                    prev_log_index: prev_idx,
-                    prev_log_term: prev_term,
-                    entries,
-                    leader_commit,
-                });
-                let Ok(frame) = encode_fast_frame(&rpc, DEFAULT_MAX_FAST_FRAME_BYTES) else {
-                    return;
-                };
-                frames.push((prev_idx, frame));
-                cursor = batch_last + 1;
-            }
-
-            if frames.is_empty() {
-                return;
-            }
-
-            let open_timeout = self.peer_rpc_timeout(&peer_urls, Duration::from_millis(500));
-            let Ok((mut send, mut recv, active_url)) = self
-                .peer_client
-                .open_replication_stream(&peer_urls, open_timeout)
-                .await
-            else {
-                return;
-            };
-
-            let resp_timeout = self
-                .peer_rpc_timeout(&peer_urls, Duration::from_millis(750))
-                .saturating_mul(u32::try_from(frames.len().min(4)).unwrap_or(1));
-            let prev_indices: Vec<u64> = frames.iter().map(|(pi, _)| *pi).collect();
-            let outbound: Vec<Bytes> = frames.into_iter().map(|(_, f)| f).collect();
-
-            let write_fut = async move {
-                for frame in outbound {
-                    if send.write_all(&frame).await.is_err() {
-                        return false;
-                    }
-                }
-                let _ = send.finish();
-                true
-            };
-
-            let read_fut = async {
-                let mut decoder = FastFrameDecoder::new(DEFAULT_MAX_FAST_FRAME_BYTES);
-                let mut buf = vec![0u8; 32 * 1024];
-                let mut received = Vec::with_capacity(prev_indices.len());
-                while received.len() < prev_indices.len() {
-                    match tokio::time::timeout(resp_timeout, recv.read(&mut buf)).await {
-                        Ok(Ok(Some(n))) => {
-                            decoder.push_chunk(&buf[..n]);
-                            while let Ok(Some(resp)) = decoder.next_frame::<PeerRpcResponse>() {
-                                received.push(resp);
-                                if received.len() >= prev_indices.len() {
-                                    break;
-                                }
-                            }
-                        }
-                        _ => return Err(()),
-                    }
-                }
-                Ok(received)
-            };
-
-            let (write_ok, read_res) = tokio::join!(write_fut, read_fut);
-            let Ok(responses) = read_res else {
-                if !write_ok {
-                    self.peer_client.evict_peer(&active_url);
-                }
-                return;
-            };
-
-            let mut retry_needed = false;
-            for (prev_idx, rpc_resp) in prev_indices.into_iter().zip(responses) {
-                let PeerRpcResponse::AppendEntries(resp) = rpc_resp else {
-                    return;
-                };
-                if resp.term > term {
-                    self.step_down_if_higher_term(resp.term);
-                    return;
-                }
-                if !resp.success {
-                    let _ = self.apply_append_entries_response(peer_id, prev_idx, term, resp);
-                    retry_needed = true;
-                    break;
-                }
-                let _ = self.apply_append_entries_response(peer_id, prev_idx, term, resp);
-            }
-
-            let (new_last_wal, _) = self.wal.last_index_and_term();
-            let cur_next = self
-                .core
-                .lock()
-                .next_index
-                .get(&peer_id)
-                .copied()
-                .unwrap_or(1);
-            if !retry_needed && cur_next > new_last_wal {
-                return;
-            }
-        }
-    }
-
-    async fn send_snapshot_to_peer(
-        self: &Arc<Self>,
-        peer_id: u64,
-        peer_urls: &[String],
-        term: u64,
-    ) {
-        let claimed = {
-            let mut c = self.core.lock();
-            if c.role != RaftRole::Leader || c.current_term != term {
-                return;
-            }
-            c.snapshot_inflight.insert(peer_id)
-        };
-        if !claimed {
-            return;
-        }
-        let snap_res = self.mvcc.export_snapshot();
-        if let Ok(snap) = snap_res
-            && let Ok(blob) = postcard::to_stdvec(&snap)
+        c.role = RaftRole::Leader;
+        c.leader_id = Some(self.cfg.node_id);
+        c.leader_client_urls
+            .clone_from(&self.cfg.advertise_client_urls);
+        if let Some(me) = c.voters.get_mut(&self.cfg.node_id)
+            && !self.cfg.advertise_client_urls.is_empty()
         {
-            let res = self
-                .peer_client
-                .send_snapshot_paced(
-                    peer_urls,
-                    term,
-                    self.cfg.node_id,
-                    snap.last_included_index,
-                    snap.last_included_term,
-                    &blob,
-                    self.cfg.snapshot_chunk_bytes,
-                )
-                .await;
-            match res {
-                Ok(peer_term) if peer_term > term => {
-                    self.step_down_if_higher_term(peer_term);
-                }
-                Ok(_) => {
-                    let mut c = self.core.lock();
-                    if c.role == RaftRole::Leader && c.current_term == term {
-                        c.match_index.insert(peer_id, snap.last_included_index);
-                        c.next_index.insert(peer_id, snap.last_included_index + 1);
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-        self.core.lock().snapshot_inflight.remove(&peer_id);
-        self.advance_leader_commit_index();
-    }
-
-    fn apply_append_entries_response(
-        &self,
-        peer_id: u64,
-        prev_idx: u64,
-        term: u64,
-        resp: AppendEntriesResp,
-    ) -> bool {
-        let (comp_idx, _) = self.wal.compacted_floor();
-        let mut need_immediate_followup = false;
-        {
-            let mut c = self.core.lock();
-            if c.role != RaftRole::Leader || c.current_term != term {
-                return false;
-            }
-            if resp.success {
-                let prev_match = c.match_index.get(&peer_id).copied().unwrap_or(0);
-                if resp.match_index >= prev_match {
-                    c.match_index.insert(peer_id, resp.match_index);
-                    c.next_index.insert(peer_id, resp.match_index + 1);
-                }
-                let (last_idx, _) = self.wal.last_index_and_term();
-                if resp.match_index < last_idx {
-                    need_immediate_followup = true;
-                }
-            } else {
-                let new_next = if let Some(ct) = resp.conflict_term {
-                    let mut scan = prev_idx;
-                    let mut found = None;
-                    while scan > comp_idx {
-                        if self.wal.term_of(scan) == Some(ct) {
-                            found = Some(scan + 1);
-                            break;
-                        }
-                        scan -= 1;
-                    }
-                    found.unwrap_or_else(|| resp.conflict_index.max(1))
-                } else {
-                    resp.conflict_index.max(1)
-                };
-                c.next_index.insert(peer_id, new_next);
-                need_immediate_followup = true;
-            }
+            me.client_urls.clone_from(&self.cfg.advertise_client_urls);
         }
 
-        self.advance_leader_commit_index();
-        need_immediate_followup
-    }
-
-    fn advance_leader_commit_index(&self) {
-        let hs_to_persist = {
-            let mut c = self.core.lock();
-            if c.role != RaftRole::Leader {
-                return;
-            }
-            let term = c.current_term;
-            let mut voter_matches: Vec<u64> = c
-                .voters
-                .keys()
-                .map(|id| {
-                    if *id == self.cfg.node_id {
-                        self.wal.last_index_and_term().0
-                    } else {
-                        c.match_index.get(id).copied().unwrap_or(0)
-                    }
-                })
-                .collect();
-            if voter_matches.is_empty() {
-                return;
-            }
-            voter_matches.sort_unstable_by(|a, b| b.cmp(a));
-            let quorum_idx = c.quorum_size().saturating_sub(1);
-            let candidate_commit = voter_matches[quorum_idx];
-
-            if candidate_commit > c.commit_index && self.wal.term_of(candidate_commit) == Some(term)
-            {
-                c.commit_index = candidate_commit;
-                Some(WalHardState {
-                    term,
-                    voted_for: c.voted_for,
-                    commit_index: candidate_commit,
-                })
-            } else {
-                None
-            }
-        };
-
-        if let Some(hs) = hs_to_persist {
-            let _ = self.wal.append_and_sync(&[], Some(hs));
-            self.apply_notify.notify_one();
-            // Trigger immediate commit-index propagation to followers!
-            self.replicate_notify.notify_waiters();
+        c.next_index.clear();
+        c.match_index.clear();
+        let all_ids: Vec<u64> = c.voters.keys().chain(c.learners.keys()).copied().collect();
+        for id in all_ids {
+            c.next_index.insert(id, last_idx + 1);
+            c.match_index.insert(id, 0);
         }
+
+        // Grant every surviving lease a fresh full `granted_ttl` window upon Leader takeover
+        // (matching upstream etcd `lessor.Promote`).
+        let now = Instant::now();
+        for timer in c.leases.values_mut() {
+            let secs = u64::try_from(timer.granted_ttl.max(1)).unwrap_or(1);
+            timer.expires_at = now + Duration::from_secs(secs);
+            timer.closing = false;
+        }
+
+        c.match_index.insert(self.cfg.node_id, noop_idx);
+        self.replicate_notify.notify_one();
     }
 }

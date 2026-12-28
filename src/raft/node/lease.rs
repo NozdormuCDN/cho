@@ -167,12 +167,17 @@ impl RaftNode {
                         let _ = self.propose_lease_end(id, term, Some(grant)).await;
                     }
 
-                    if let Some(pace_delay) = self.congestion.compaction_step_delay(16 * 1024)
-                        && let Ok(pruned) = self.mvcc.compact_step(64)
-                        && pruned > 0
-                        && pace_delay > Duration::ZERO
-                    {
-                        tokio::time::sleep(pace_delay.min(Duration::from_millis(20))).await;
+                    if let Some(delay) = self.congestion.compaction_step_delay(16 * 1024) {
+                        match self.mvcc.compact_step(64) {
+                            Ok(pruned) if pruned > 0 && !delay.is_zero() => {
+                                tokio::time::sleep(delay.min(Duration::from_millis(20))).await;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                self.halt(&mut self.core.lock(), error);
+                                return;
+                            }
+                        }
                     }
                 }
             }

@@ -1,6 +1,6 @@
 use super::{
     AppliedOutcome, ChoWireError, Duration, MAX_GROUP_COMMIT_BATCH, QueuedProposal, RaftCommand,
-    RaftNode, RaftRole, WalHardState, WalLogEntry, oneshot,
+    RaftNode, RaftRole, WalLogEntry, oneshot,
 };
 use crate::proto::TxnRequest;
 
@@ -13,6 +13,7 @@ impl RaftNode {
     ///
     /// Returns [`ChoWireError`] if this node is not Leader, steps down mid-commit, or apply fails.
     pub async fn propose_command(&self, cmd: RaftCommand) -> Result<AppliedOutcome, ChoWireError> {
+        self.ensure_running()?;
         let term = {
             let core = self.core.lock();
             if core.role != RaftRole::Leader {
@@ -188,25 +189,15 @@ impl RaftNode {
         if entries.is_empty() {
             return;
         }
-        let state = single.then_some(WalHardState {
-            term,
-            voted_for: Some(self.cfg.node_id),
-            commit_index: last,
-        });
-        if let Err(err) = self.wal.append_and_sync(&entries, state) {
-            for entry in &entries {
-                if let Some(tx) = core.waiters.remove(&entry.index) {
-                    let _ = tx.send(Err(err.to_wire_error()));
-                }
-            }
-            return;
-        }
-        core.match_index.insert(self.cfg.node_id, last);
+        let mut next = core.hard_state();
         if single {
-            core.commit_index = last;
-            self.apply_notify.notify_one();
-        } else {
-            self.replicate_notify.notify_one();
+            next.commit_index = last;
+        }
+        if self.persist(&mut core, &entries, next) {
+            core.match_index.insert(self.cfg.node_id, last);
+            if !single {
+                self.replicate_notify.notify_one();
+            }
         }
     }
 
