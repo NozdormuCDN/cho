@@ -538,6 +538,36 @@ impl RegionWal {
         })
     }
 
+    #[cfg(feature = "raft")]
+    pub(crate) fn commit_through(&self, committed: Option<LogId>) -> Result<(), StorageError> {
+        self.with_writer(|w| {
+            if let Some(log) = committed {
+                let index = log
+                    .index
+                    .checked_add(1)
+                    .ok_or_else(|| StorageError::Integrity("invalid commit index".to_owned()))?;
+                let term = w
+                    .staged_entries
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.index == index)
+                    .map(|entry| entry.term)
+                    .or_else(|| self.term_of(index));
+                if term != Some(log.leader_id.term) {
+                    return Err(StorageError::Integrity(
+                        "commit does not match the log".to_owned(),
+                    ));
+                }
+            }
+            let mut state = w.staged_hard_state.unwrap_or_else(|| self.hard_state());
+            if state.committed != committed {
+                state.committed = committed;
+                self.stage_locked(w, &[], Some(state))?;
+            }
+            self.flush_locked(w)
+        })
+    }
+
     /// Persists a suffix truncation removing all uncommitted log entries at `>= from_index`.
     ///
     /// # Errors

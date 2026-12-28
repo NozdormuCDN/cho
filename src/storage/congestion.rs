@@ -75,6 +75,11 @@ impl Default for ChoCongestionController {
 }
 
 impl ChoCongestionController {
+    #[cfg(all(test, feature = "raft"))]
+    pub(crate) fn io_samples(&self) -> u64 {
+        self.state.lock().samples
+    }
+
     /// Creates a new [`ChoCongestionController`] with client write concurrency bounds
     /// `[min_write_concurrency, max_write_concurrency]`.
     #[must_use]

@@ -26,6 +26,7 @@ pub(super) type Entry = EntryOf<RaftTypes>;
 pub(super) type Vote = VoteOf<RaftTypes>;
 
 const QUEUED_BYTES: usize = 32 << 20;
+const QUEUE_DEPTH: usize = 64;
 
 pub(super) fn id(term: u64, index: u64) -> LogId {
     LogId::new_term_index(term, index)
@@ -97,7 +98,7 @@ impl LogStore {
                 ..Progress::default()
             }),
         });
-        let (writes, rx) = mpsc::channel(64);
+        let (writes, rx) = mpsc::channel(QUEUE_DEPTH);
         let (done, drained) = watch::channel(false);
         let worker = shared.clone();
         std::thread::Builder::new()
@@ -133,51 +134,55 @@ impl LogStore {
 impl Shared {
     fn write_loop(&self, mut rx: mpsc::Receiver<Write>) {
         let mut deferred = None;
-        while let Some(job) = deferred.take().or_else(|| rx.blocking_recv()) {
-            match job {
-                Write::Fence(op, tx) => {
-                    let result = self.persist(op);
-                    if result.is_err() {
-                        self.progress.write().failed = true;
-                    }
-                    let _ = tx.send(result);
-                }
-                Write::Append(batch, callback, permit) => {
-                    let mut callbacks = vec![(callback, permit)];
-                    let mut result = self.stage(&batch);
-                    while result.is_ok() && callbacks.len() < 64 {
-                        match rx.try_recv() {
-                            Ok(Write::Append(batch, callback, permit)) => {
-                                callbacks.push((callback, permit));
-                                result = self.stage(&batch);
-                            }
-                            Ok(fence) => {
-                                deferred = Some(fence);
-                                break;
-                            }
-                            Err(_) => break,
+        let mut callbacks = Vec::with_capacity(QUEUE_DEPTH);
+        while let Some(mut job) = deferred.take().or_else(|| rx.blocking_recv()) {
+            let mut fence = None;
+            let result = loop {
+                match job {
+                    Write::Append(batch, callback, permit) => {
+                        callbacks.push((callback, permit));
+                        if let Err(err) = self.stage(&batch) {
+                            break Err(err);
                         }
                     }
-                    let result =
-                        result.and_then(|()| self.wal.flush_and_sync().map_err(io::Error::other));
+                    Write::Fence(op, reply)
+                        if callbacks.is_empty() || matches!(op, Fence::Commit(_)) =>
                     {
-                        let mut p = self.progress.write();
-                        p.pending.drain(..callbacks.len());
-                        if result.is_ok() {
-                            p.flushed = p.submitted;
-                        } else {
-                            p.failed = true;
-                        }
+                        fence = Some(reply);
+                        break self.persist(op);
                     }
-                    for (callback, _permit) in callbacks {
-                        callback.io_completed(
-                            result
-                                .as_ref()
-                                .copied()
-                                .map_err(|e| io::Error::other(e.to_string())),
-                        );
+                    other @ Write::Fence(..) => {
+                        deferred = Some(other);
+                        break self.wal.flush_and_sync().map_err(io::Error::other);
                     }
                 }
+                if callbacks.len() < QUEUE_DEPTH
+                    && let Ok(next) = rx.try_recv()
+                {
+                    job = next;
+                } else {
+                    break self.wal.flush_and_sync().map_err(io::Error::other);
+                }
+            };
+            {
+                let mut p = self.progress.write();
+                p.pending.drain(..callbacks.len());
+                if result.is_ok() {
+                    p.flushed = p.submitted;
+                } else {
+                    p.failed = true;
+                }
+            }
+            for (callback, _permit) in callbacks.drain(..) {
+                callback.io_completed(
+                    result
+                        .as_ref()
+                        .copied()
+                        .map_err(|e| io::Error::other(e.to_string())),
+                );
+            }
+            if let Some(reply) = fence {
+                let _ = reply.send(result);
             }
         }
     }
@@ -194,19 +199,20 @@ impl Shared {
 
     fn persist(&self, op: Fence) -> io::Result<()> {
         self.progress.read().check()?;
-        let mut state = self.wal.hard_state();
         match op {
-            Fence::Vote(v) => state.vote = Some(v),
-            Fence::Commit(committed) => {
-                if let Some(log) = committed
-                    && self.wal.term_of(log.index + 1) != Some(log.leader_id.term)
-                {
-                    return Err(io::Error::other(
-                        "commit does not match a durable log entry",
-                    ));
+            Fence::Vote(vote) => {
+                let mut state = self.wal.hard_state();
+                if state.vote != Some(vote) {
+                    state.vote = Some(vote);
+                    self.wal
+                        .append_and_sync(&[], Some(state))
+                        .map_err(io::Error::other)?;
                 }
-                state.committed = committed;
             }
+            Fence::Commit(committed) => self
+                .wal
+                .commit_through(committed)
+                .map_err(io::Error::other)?,
             Fence::Truncate(last) => {
                 let mut p = self.progress.write();
                 let start = last.map_or(0, |log| log.index + 1);
@@ -220,7 +226,6 @@ impl Shared {
                 p.flushed = index.checked_sub(1).map(|i| id(term, i));
                 p.submitted = p.flushed;
                 p.accepted = p.flushed;
-                return Ok(());
             }
             Fence::Purge(log) => {
                 let mut p = self.progress.write();
@@ -230,13 +235,7 @@ impl Shared {
                     p.submitted = p.flushed;
                     p.accepted = p.flushed;
                 }
-                return Ok(());
             }
-        }
-        if state != self.wal.hard_state() {
-            self.wal
-                .append_and_sync(&[], Some(state))
-                .map_err(io::Error::other)?;
         }
         Ok(())
     }

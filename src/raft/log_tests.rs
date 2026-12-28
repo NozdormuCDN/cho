@@ -200,3 +200,54 @@ async fn failed_writes_fence_the_log_and_all_later_decisions() {
         }
     }
 }
+
+#[tokio::test]
+async fn queued_commit_and_append_share_one_sync_and_one_failure_boundary() {
+    use crate::storage::ChoCongestionController;
+    use futures_util::FutureExt;
+    for cut in [
+        None,
+        Some(IoFault::Write),
+        Some(IoFault::Short(33)),
+        Some(IoFault::Sync),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let congestion = Arc::new(ChoCongestionController::default());
+        let wal = Arc::new(RegionWal::open(dir.path(), 4096, congestion.clone()).unwrap());
+        let mut store = LogStore::open(wal.clone()).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        *wal.next_io.lock() = Some(IoFault::Pause(barrier.clone()));
+        let (first, done) = RaftTypes::oneshot();
+        store
+            .append([Entry::new_blank(id(1, 0))], IOFlushed::signal(first))
+            .await
+            .unwrap();
+        barrier.wait();
+        let fail = cut.is_some();
+        let fully_written = matches!(cut, None | Some(IoFault::Sync));
+        *wal.next_io.lock() = cut;
+        let (second, appended) = RaftTypes::oneshot();
+        store
+            .append([Entry::new_blank(id(1, 1))], IOFlushed::signal(second))
+            .await
+            .unwrap();
+        let mut committed = Box::pin(store.save_committed(Some(id(1, 1))));
+        let early = committed.as_mut().now_or_never();
+        barrier.wait();
+        assert!(early.is_none());
+        done.await.unwrap().unwrap();
+        assert_eq!(appended.await.unwrap().is_err(), fail);
+        assert_eq!(committed.await.is_err(), fail);
+        assert_eq!(congestion.io_samples(), 2);
+        assert_eq!(wal.hard_state().committed, (!fail).then_some(id(1, 1)));
+        assert_eq!(wal.last_index_and_term().0, if fail { 1 } else { 2 });
+        drop(store);
+        drop(wal);
+        let recovered = RegionWal::open(dir.path(), 4096, Arc::default()).unwrap();
+        assert_eq!(
+            recovered.hard_state().committed,
+            fully_written.then_some(id(1, 1))
+        );
+        assert!(recovered.read_entry(1).unwrap().is_some());
+    }
+}
