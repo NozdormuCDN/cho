@@ -44,13 +44,6 @@ impl RaftNode {
             _ => Ok(()),
         }
         .map_err(|e| e.to_wire_error())?;
-        let removal = matches!(
-            command,
-            RaftCommand::ExpireLease { .. } | RaftCommand::LeaseRevoke { .. }
-        );
-        if removal {
-            self.confirm_read_index().await?;
-        }
         let bytes = postcard::experimental::serialized_size(&command)
             .map_err(|e| ChoWireError::Internal(e.to_string()))?
             + 64;
@@ -66,17 +59,16 @@ impl RaftNode {
             .map_err(unavailable)?;
         let slot = self.proposals.try_reserve().map_err(unavailable)?;
         if let RaftCommand::LeaseRevoke { id } | RaftCommand::ExpireLease { id, .. } = command {
-            let mut book = self.machine.leases.lock();
-            if !self.is_leader() || self.current_term() != term {
-                return Err(self.not_leader_error());
-            }
-            book.take_over(term);
+            let mut book = self.confirmed_leases(term, Some(id)).await?;
             let timer = book
                 .timers
                 .get_mut(&id)
                 .ok_or(ChoWireError::LeaseNotFound { lease_id: id })?;
-            if timer.closing
-                || matches!(command,RaftCommand::ExpireLease{grant_index,..} if timer.grant_index!=grant_index || timer.expires_at>Instant::now())
+            if timer.closing {
+                return Err(unavailable("lease removal in progress"));
+            }
+            if let RaftCommand::ExpireLease { grant_index, .. } = command
+                && (timer.grant_index != grant_index || timer.expires_at > Instant::now())
             {
                 return Err(unavailable("superseded lease removal"));
             }
@@ -90,8 +82,10 @@ impl RaftNode {
             budget,
         });
         tokio::select! {
-            ()=self.stopping()=>Err(unavailable("node stopping")),
-            received=tokio::time::timeout(self.commit_timeout(),rx)=>received.map_err(unavailable)?.map_err(unavailable)?,
+            () = self.stopping() => Err(unavailable("node stopping")),
+            received = tokio::time::timeout(self.commit_timeout(), rx) => {
+                received.map_err(unavailable)?.map_err(unavailable)?
+            }
         }
     }
 
@@ -100,12 +94,17 @@ impl RaftNode {
         let mut streams = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                ()=self.stopping()=>return,
-                finished=streams.join_next(),if !streams.is_empty()=>{
-                    if let Some(Err(error))=finished{self.halt(error);return;}
+                () = self.stopping() => return,
+                finished = streams.join_next(), if !streams.is_empty() => {
+                    if let Some(Err(error)) = finished {
+                        self.halt(error);
+                        return;
+                    }
                     continue;
                 }
-                n=queue.recv_many(&mut batch,512)=>if n==0{return;}
+                count = queue.recv_many(&mut batch, 512) => {
+                    if count == 0 { return; }
+                }
             }
             let term = self.current_term();
             let mut commands = Vec::with_capacity(batch.len());

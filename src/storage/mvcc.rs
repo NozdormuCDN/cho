@@ -640,7 +640,12 @@ impl MvccEngine {
     #[doc = "# Errors"]
     #[doc = "Requires a valid state image."]
     pub fn get_lease(&self, id: i64) -> Result<Option<StoredLease>, StorageError> {
-        Ok(self.root.read().leases.get(&id).map(|l| (**l).clone()))
+        Ok(self.lease_at_head(id).1.map(|lease| (*lease).clone()))
+    }
+
+    pub(crate) fn lease_at_head(&self, id: i64) -> (u64, Option<Arc<StoredLease>>) {
+        let root = self.root.read();
+        (root.meta.current_revision, root.leases.get(&id).cloned())
     }
 
     #[doc = "Returns all grants in lease ID order."]

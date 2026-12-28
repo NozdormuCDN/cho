@@ -1,6 +1,7 @@
 use super::*;
 use crate::proto::PutRequest;
 use crate::raft::tests::single_node;
+use futures_util::FutureExt;
 use std::time::Instant;
 
 async fn grant(node: &RaftNode, ttl: i64) {
@@ -101,6 +102,55 @@ async fn lease_expiry_cannot_cross_an_id_regrant_or_successful_renewal() {
             .attached_keys
             .len(),
         1
+    );
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_keepalive_and_revoke_cannot_target_a_reused_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = single_node(&dir).await;
+    grant(&node, 10).await;
+    let mut keepalive = std::pin::pin!(renew(&node));
+    let mut revoke = std::pin::pin!(node.propose_command(RaftCommand::LeaseRevoke { id: 71 }));
+    assert!(keepalive.as_mut().now_or_never().is_none());
+    assert!(revoke.as_mut().now_or_never().is_none());
+    node.propose_command(RaftCommand::LeaseRevoke { id: 71 })
+        .await
+        .unwrap();
+    grant(&node, 60).await;
+    let new_deadline = node.machine.leases.lock().timers[&71].expires_at;
+    assert!(matches!(
+        keepalive.await,
+        ChoFastResponse::Error(ChoWireError::Unavailable(_))
+    ));
+    assert!(matches!(revoke.await, Err(ChoWireError::Unavailable(_))));
+    assert_eq!(
+        node.machine.leases.lock().timers[&71].expires_at,
+        new_deadline
+    );
+    assert!(matches!(renew(&node).await, ChoFastResponse::LeaseKeepAlive(resp) if resp.ttl == 60));
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn largest_explicit_lease_does_not_wrap_automatic_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = single_node(&dir).await;
+    node.propose_command(RaftCommand::LeaseGrant {
+        id: i64::MAX,
+        ttl: 60,
+    })
+    .await
+    .unwrap();
+    let response = node
+        .execute_fast(
+            ChoFastRequest::LeaseGrant(LeaseGrantRequest { id: 0, ttl: 60 }),
+            false,
+        )
+        .await;
+    assert!(
+        matches!(response, ChoFastResponse::LeaseGrant(grant) if grant.id > 0 && grant.id < i64::MAX)
     );
     node.shutdown().await.unwrap();
 }

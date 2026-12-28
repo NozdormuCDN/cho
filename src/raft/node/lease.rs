@@ -15,7 +15,7 @@ pub(in crate::raft) struct Timer {
 
 pub(in crate::raft) struct Leases {
     pub(in crate::raft) timers: BTreeMap<i64, Timer>,
-    next_lease_seq: u64,
+    next_lease_seq: i64,
     term: u64,
 }
 
@@ -23,7 +23,7 @@ impl Leases {
     pub(in crate::raft) fn restore(member: u64, leases: Vec<StoredLease>) -> Self {
         let mut book = Self {
             timers: BTreeMap::new(),
-            next_lease_seq: (member << 40) | 1,
+            next_lease_seq: ((member << 40).cast_signed() & i64::MAX) | 1,
             term: 0,
         };
         for lease in leases {
@@ -55,13 +55,44 @@ impl Leases {
                 closing: false,
             },
         );
-        self.next_lease_seq = self
-            .next_lease_seq
-            .max(id.cast_unsigned().saturating_add(1));
+    }
+
+    fn allocate_id(&mut self) -> i64 {
+        loop {
+            let id = self.next_lease_seq;
+            self.next_lease_seq = id.checked_add(1).unwrap_or(1);
+            if !self.timers.contains_key(&id) {
+                return id;
+            }
+        }
     }
 }
 
 impl RaftNode {
+    pub(super) async fn confirmed_leases(
+        &self,
+        term: u64,
+        id: Option<i64>,
+    ) -> Result<parking_lot::MutexGuard<'_, Leases>, ChoWireError> {
+        let grant = |book: &Leases| {
+            id.and_then(|key| book.timers.get(&key))
+                .map(|timer| timer.grant_index)
+        };
+        let before = grant(&self.machine.leases.lock());
+        self.confirm_read_index().await?;
+        let mut book = self.machine.leases.lock();
+        if !self.is_leader() || self.current_term() != term || *self.shutdown_tx.borrow() {
+            return Err(self.not_leader_error());
+        }
+        if grant(&book) != before {
+            return Err(ChoWireError::Unavailable(
+                "lease grant changed during confirmation".to_owned(),
+            ));
+        }
+        book.take_over(term);
+        Ok(book)
+    }
+
     pub(super) async fn handle_lease_grant(
         &self,
         req: LeaseGrantRequest,
@@ -70,10 +101,7 @@ impl RaftNode {
         let id = if req.id != 0 {
             req.id
         } else {
-            let mut c = self.machine.leases.lock();
-            let allocated = i64::try_from(c.next_lease_seq & 0x7FFF_FFFF_FFFF_FFFF).unwrap_or(1);
-            c.next_lease_seq = c.next_lease_seq.saturating_add(1);
-            allocated
+            self.machine.leases.lock().allocate_id()
         };
         match self
             .propose_command(RaftCommand::LeaseGrant { id, ttl })
@@ -91,12 +119,7 @@ impl RaftNode {
         req: LeaseKeepAliveRequest,
     ) -> Result<ChoFastResponse, ChoWireError> {
         let term = self.current_term();
-        self.confirm_read_index().await?;
-        let mut core = self.machine.leases.lock();
-        if !self.is_leader() || self.current_term() != term || *self.shutdown_tx.borrow() {
-            return Err(self.not_leader_error());
-        }
-        core.take_over(term);
+        let mut core = self.confirmed_leases(term, Some(req.id)).await?;
         let ttl = if let Some(timer) = core.timers.get_mut(&req.id) {
             if timer.closing {
                 return Err(ChoWireError::Unavailable(
@@ -124,50 +147,33 @@ impl RaftNode {
         self: &Arc<Self>,
         req: LeaseTimeToLiveRequest,
     ) -> Result<ChoFastResponse, ChoWireError> {
-        self.confirm_read_index().await?;
-
-        let stored = self
-            .machine
-            .mvcc
-            .get_lease(req.id)
-            .map_err(|e| e.to_wire_error())?;
-        let header = self.machine.mvcc.make_header(
-            self.cfg.node_id,
-            self.current_term(),
-            self.machine.mvcc.current_revision(),
-        );
-
-        let Some(lease) = stored else {
-            return Ok(ChoFastResponse::LeaseTimeToLive(LeaseTimeToLiveResponse {
-                header,
-                id: req.id,
-                ttl: -1,
-                granted_ttl: 0,
-                keys: Vec::new(),
-            }));
-        };
-
-        let rem_ttl = {
-            let c = self.machine.leases.lock();
-            c.timers.get(&req.id).map_or(lease.granted_ttl, |t| {
-                let now = Instant::now();
-                if t.expires_at <= now {
+        let term = self.current_term();
+        let book = self.confirmed_leases(term, Some(req.id)).await?;
+        let (revision, lease) = self.machine.mvcc.lease_at_head(req.id);
+        let (ttl, granted_ttl) = match book.timers.get(&req.id) {
+            None => (-1, 0),
+            Some(timer) => {
+                let remaining = timer.expires_at.saturating_duration_since(Instant::now());
+                let ttl = if remaining.is_zero() {
                     0
                 } else {
-                    i64::try_from(t.expires_at.duration_since(now).as_secs().max(1)).unwrap_or(1)
-                }
-            })
+                    remaining.as_secs().max(1).cast_signed()
+                };
+                (ttl, timer.granted_ttl)
+            }
         };
-        let keys = if req.keys {
-            lease.attached_keys.into_iter().collect()
-        } else {
-            Vec::new()
-        };
+        drop(book);
+        let keys = lease.filter(|_| req.keys).map_or_else(Vec::new, |lease| {
+            lease.attached_keys.iter().cloned().collect()
+        });
         Ok(ChoFastResponse::LeaseTimeToLive(LeaseTimeToLiveResponse {
-            header,
+            header: self
+                .machine
+                .mvcc
+                .make_header(self.cfg.node_id, term, revision),
             id: req.id,
-            ttl: rem_ttl,
-            granted_ttl: lease.granted_ttl,
+            ttl,
+            granted_ttl,
             keys,
         }))
     }
@@ -177,41 +183,51 @@ impl RaftNode {
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_millis(80));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                _ = shutdown_rx.changed() => return,
+                _ = tick.tick() => {}
+            }
+            let term = self.current_term();
+            if self.is_leader() {
+                let takeover = {
+                    let book = self.machine.leases.lock();
+                    !book.timers.is_empty() && book.term != term
+                };
+                if takeover {
+                    drop(self.confirmed_leases(term, None).await);
+                }
+                let candidates: Vec<_> = {
+                    let book = self.machine.leases.lock();
+                    let now = Instant::now();
+                    book.timers
+                        .iter()
+                        .filter(|(_, timer)| {
+                            book.term == term && !timer.closing && timer.expires_at <= now
+                        })
+                        .map(|(&id, timer)| RaftCommand::ExpireLease {
+                            id,
+                            grant_index: timer.grant_index,
+                        })
+                        .collect()
+                };
+                for expiry in candidates {
+                    if *shutdown_rx.borrow() || self.current_term() != term {
                         break;
                     }
+                    let _ = self.propose_command(expiry).await;
                 }
-                _ = tick.tick() => {
-                    let term=self.current_term();
-                    if self.is_leader(){
-                        let takeover={let leases=self.machine.leases.lock();!leases.timers.is_empty() && leases.term!=term};
-                        if takeover && self.confirm_read_index().await.is_ok() && self.current_term()==term && self.is_leader(){
-                            self.machine.leases.lock().take_over(term);
-                        }
-                        let candidates:Vec<_>={
-                            let leases=self.machine.leases.lock();
-                            let now=Instant::now();
-                            leases.timers.iter().filter(|(_,timer)|leases.term==term && !timer.closing && timer.expires_at<=now).map(|(&id,timer)|(id,timer.grant_index)).collect()
-                        };
-                        for (id,grant_index) in candidates {
-                            if *shutdown_rx.borrow() || self.current_term()!=term {break;}
-                            let _=self.propose_command(RaftCommand::ExpireLease{id,grant_index}).await;
-                        }
+            }
+            if let Some(delay) = self.congestion.compaction_step_delay(16 * 1024) {
+                match self.machine.mvcc.compact_step(64) {
+                    Ok(pruned) if pruned > 0 && !delay.is_zero() => {
+                        tokio::time::sleep(delay.min(Duration::from_millis(20))).await;
                     }
-                    if let Some(delay) = self.congestion.compaction_step_delay(16 * 1024) {
-                        match self.machine.mvcc.compact_step(64) {
-                            Ok(pruned) if pruned > 0 && !delay.is_zero() => {
-                                tokio::time::sleep(delay.min(Duration::from_millis(20))).await;
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                self.halt(error);
-                                return;
-                            }
-                        }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.halt(error);
+                        return;
                     }
                 }
             }

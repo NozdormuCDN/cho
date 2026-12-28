@@ -169,9 +169,12 @@ impl RaftNode {
                 return;
             }
             tokio::select! {
-                ()=self.stopping()=>return,
-                changed=metrics.changed()=>if changed.is_err(){
-                    self.halt("Raft metrics channel closed");return;
+                () = self.stopping() => return,
+                changed = metrics.changed() => {
+                    if changed.is_err() {
+                        self.halt("Raft metrics channel closed");
+                        return;
+                    }
                 }
             }
         }
