@@ -4,12 +4,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::proto::{KeyValue, RangeRequest, RangeResponse};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::Notify;
+use tokio::sync::oneshot;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::storage::error::StorageError;
@@ -498,17 +497,24 @@ impl RangeFlightKey {
     }
 }
 
-#[derive(Debug)]
-struct InFlightRange {
-    result: Mutex<Option<Result<RangeResponse, String>>>,
-    done: Notify,
+struct InFlightRange<'a> {
+    owner: &'a RangeSingleflight,
+    key: Option<RangeFlightKey>,
+}
+
+impl Drop for InFlightRange<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = &self.key {
+            self.owner.flights.lock().remove(key);
+        }
+    }
 }
 
 /// Singleflight read coalescer deduplicating concurrent identical `(key, range_end, revision, limit)`
 /// range scans against the pinned state.
 #[derive(Debug, Default)]
 pub struct RangeSingleflight {
-    flights: Mutex<HashMap<RangeFlightKey, Arc<InFlightRange>>>,
+    flights: Mutex<HashMap<RangeFlightKey, Vec<oneshot::Sender<RangeResponse>>>>,
     coalesced_followers: AtomicUsize,
 }
 
@@ -540,42 +546,36 @@ impl RangeSingleflight {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<RangeResponse, StorageError>>,
     {
-        let existing = {
-            let mut map = self.flights.lock();
-            if let Some(flight) = map.get(&flight_key) {
-                Some(Arc::clone(flight))
-            } else {
-                let flight = Arc::new(InFlightRange {
-                    result: Mutex::new(None),
-                    done: Notify::new(),
-                });
-                map.insert(flight_key.clone(), Arc::clone(&flight));
-                None
-            }
-        };
-
-        if let Some(flight) = existing {
-            self.coalesced_followers.fetch_add(1, Ordering::Relaxed);
-            loop {
-                let notified = flight.done.notified();
-                if let Some(res) = flight.result.lock().as_ref() {
-                    return res.clone().map_err(StorageError::Integrity);
-                }
-                notified.await;
+        loop {
+            let receiver = {
+                let mut flights = self.flights.lock();
+                let Some(waiting) = flights.get_mut(&flight_key) else {
+                    flights.insert(flight_key.clone(), Vec::new());
+                    break;
+                };
+                self.coalesced_followers.fetch_add(1, Ordering::Relaxed);
+                let (sender, receiver) = oneshot::channel();
+                waiting.push(sender);
+                receiver
+            };
+            if let Ok(result) = receiver.await {
+                return Ok(result);
             }
         }
-
-        let outcome = compute().await;
-        let stored = match &outcome {
-            Ok(resp) => Ok(resp.clone()),
-            Err(err) => Err(err.to_string()),
+        let mut flight = InFlightRange {
+            owner: self,
+            key: Some(flight_key),
         };
-
-        let removed = self.flights.lock().remove(&flight_key);
-        if let Some(flight) = removed {
-            *flight.result.lock() = Some(stored);
-            flight.done.notify_waiters();
+        let response = compute().await?;
+        let waiting = flight
+            .key
+            .take()
+            .and_then(|key| self.flights.lock().remove(&key));
+        for sender in waiting.into_iter().flatten() {
+            if !sender.is_closed() {
+                let _ = sender.send(response.clone());
+            }
         }
-        outcome
+        Ok(response)
     }
 }

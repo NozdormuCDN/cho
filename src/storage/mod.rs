@@ -287,6 +287,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn singleflight_releases_followers_when_the_scanner_is_cancelled() {
+        let sf = RangeSingleflight::new();
+        let key = RangeFlightKey::from_request(&RangeRequest::prefix(b"/test"), 4);
+        let mut owner = Box::pin(sf.execute(key.clone(), std::future::pending));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(owner.as_mut().poll(&mut cx).is_pending());
+        let mut reader = Box::pin(sf.execute(key, || async {
+            Err(StorageError::Compacted {
+                compact_revision: 5,
+            })
+        }));
+        assert!(reader.as_mut().poll(&mut cx).is_pending());
+        drop(owner);
+        let result = tokio::time::timeout(Duration::from_millis(100), reader)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(StorageError::Compacted {
+                compact_revision: 5
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn singleflight_coalesces_concurrent_identical_range_reads() {
         let sf = Arc::new(RangeSingleflight::new());
         let executions = Arc::new(AtomicUsize::new(0));
