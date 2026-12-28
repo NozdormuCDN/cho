@@ -146,6 +146,86 @@ mod tests {
             .unwrap();
         assert_eq!(range.count, 4);
 
+        let rejected = node
+            .propose_command(RaftCommand::LeaseRevoke { id: 1234 })
+            .await;
+        assert!(matches!(
+            rejected,
+            Err(crate::proto::ChoWireError::LeaseNotFound { .. })
+        ));
         node.shutdown().await.unwrap();
+        let stopped = node.wal().hard_state();
+        assert_eq!(node.mvcc().applied_position().0, stopped.commit_index);
+        let rejected = node.propose_command(RaftCommand::Noop).await;
+        assert_eq!(node.wal().hard_state(), stopped);
+        assert!(matches!(
+            rejected,
+            Err(crate::proto::ChoWireError::Unavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_seals_the_last_committed_entry_and_replay_rejects_a_gap() {
+        use crate::storage::{WalHardState, WalLogEntry};
+
+        let tmp = tempdir().unwrap();
+        let congestion = Arc::new(ChoCongestionController::default());
+        let wal =
+            Arc::new(RegionWal::open(tmp.path().join("wal"), 4096, congestion.clone()).unwrap());
+        let mvcc = Arc::new(
+            RedbMvccEngine::open(
+                MvccConfig::new(tmp.path().join("mvcc.redb"), 42),
+                congestion.clone(),
+            )
+            .unwrap(),
+        );
+        let start = || {
+            RaftNode::start(
+                RaftConfig {
+                    cluster_id: 42,
+                    ..RaftConfig::default()
+                },
+                wal.clone(),
+                mvcc.clone(),
+                congestion.clone(),
+                &test_tls_material(),
+                bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
+            )
+        };
+        let node = start().unwrap();
+        wal.append_and_sync(
+            &[WalLogEntry {
+                index: 1,
+                term: 1,
+                payload: postcard::to_stdvec(&RaftCommand::Put(PutRequest::new(
+                    b"probe".to_vec(),
+                    b"v".to_vec(),
+                )))
+                .unwrap(),
+            }],
+            None,
+        )
+        .unwrap();
+        node.handle_peer_rpc(PeerRpcRequest::ReadQuorumPing {
+            term: 2,
+            leader_id: 2,
+            read_seq: 1,
+            commit_index: 1,
+        })
+        .await;
+        node.shutdown().await.unwrap();
+        assert_eq!(wal.hard_state().commit_index, 1);
+        assert_eq!(mvcc.applied_position(), (1, 1));
+        assert_eq!(mvcc.current_revision(), 2);
+        wal.append_and_sync(
+            &[],
+            Some(WalHardState {
+                commit_index: 2,
+                ..wal.hard_state()
+            }),
+        )
+        .unwrap();
+        assert!(start().is_err());
+        assert_eq!(wal.hard_state().commit_index, 2);
     }
 }

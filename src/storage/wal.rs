@@ -502,6 +502,12 @@ impl RegionWal {
             path: path.clone(),
             source,
         })?;
+        File::open(&self.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|source| StorageError::Io {
+                path: self.dir.clone(),
+                source,
+            })?;
         w.segments.insert(
             next_id,
             SegmentMeta {
