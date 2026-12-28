@@ -605,12 +605,20 @@ impl RaftNode {
     /// be confirmed.
     pub async fn confirm_read_index(&self) -> Result<u64, ChoWireError> {
         self.ensure_running()?;
+        let term = self.current_term();
         let read = self.consensus.ensure_linearizable(ReadPolicy::ReadIndex);
         let barrier = tokio::time::timeout(self.commit_timeout(), read)
             .await
             .map_err(unavailable)?
             .map_err(unavailable)?;
         self.ensure_running()?;
+        if !self
+            .consensus
+            .as_leader()
+            .is_ok_and(|leader| leader.to_committed_leader_id().term == term)
+        {
+            return Err(self.not_leader_error());
+        }
         Ok(barrier.index() + 1)
     }
 

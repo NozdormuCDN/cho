@@ -130,3 +130,30 @@ async fn persistence_failure_aborts_waiters_and_prevents_later_writes() {
         assert!(node.shutdown().await.is_err());
     }
 }
+
+#[tokio::test]
+async fn a_delayed_read_barrier_cannot_survive_a_term_change() {
+    use crate::raft::log::Vote;
+    use futures_util::FutureExt;
+    use openraft::raft::AppendEntriesRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let node = single_node(&dir).await;
+    let term = node.current_term();
+    let mut delayed = std::pin::pin!(node.confirm_read_index());
+    assert!(delayed.as_mut().now_or_never().is_none());
+    node.confirm_read_index().await.unwrap();
+    let last = node.wal.hard_state().committed;
+    node.consensus
+        .append_entries(AppendEntriesRequest {
+            vote: Vote::new_committed(term + 1, 2),
+            prev_log_id: last,
+            entries: vec![],
+            leader_commit: last,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(node.current_term() > term);
+    assert!(delayed.await.is_err());
+    node.shutdown().await.unwrap();
+}
