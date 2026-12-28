@@ -1669,7 +1669,10 @@ impl RaftNode {
     #[allow(clippy::too_many_lines)]
     fn on_install_snapshot_chunk(&self, req: &SnapshotChunkReq) -> SnapshotChunkResp {
         let mut c = self.core.lock();
-        if req.term < c.current_term {
+        if req.term < c.current_term
+            || req.last_included_index < c.commit_index
+            || req.last_included_term > req.term
+        {
             return SnapshotChunkResp {
                 term: c.current_term,
                 accepted: false,
@@ -1704,6 +1707,7 @@ impl RaftNode {
         };
         if inc.term != req.term
             || inc.last_included_index != req.last_included_index
+            || inc.last_included_term != req.last_included_term
             || inc.buf.len() as u64 != req.offset
         {
             c.incoming_snapshot = None;
@@ -1737,7 +1741,27 @@ impl RaftNode {
                 accepted: false,
             };
         };
-        if self.mvcc.install_snapshot(&snap_data).is_err() {
+        if snap_data.last_included_index != completed.last_included_index
+            || snap_data.last_included_term != completed.last_included_term
+            || self.mvcc.install_snapshot(&snap_data).is_err()
+        {
+            return SnapshotChunkResp {
+                term: cur_term,
+                accepted: false,
+            };
+        }
+        if self
+            .wal
+            .append_and_sync(
+                &[],
+                Some(WalHardState {
+                    term: cur_term,
+                    voted_for,
+                    commit_index: completed.last_included_index,
+                }),
+            )
+            .is_err()
+        {
             return SnapshotChunkResp {
                 term: cur_term,
                 accepted: false,
@@ -1746,14 +1770,6 @@ impl RaftNode {
         self.wal
             .set_compacted_floor(completed.last_included_index, completed.last_included_term);
         let _ = self.wal.purge_segments_up_to(completed.last_included_index);
-        let _ = self.wal.append_and_sync(
-            &[],
-            Some(WalHardState {
-                term: cur_term,
-                voted_for,
-                commit_index: completed.last_included_index,
-            }),
-        );
 
         {
             let mut c2 = self.core.lock();

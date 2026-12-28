@@ -400,6 +400,34 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn restoring_a_foreign_or_older_snapshot_preserves_committed_state() {
+        let tmp = tempdir().unwrap();
+        let db = RedbMvccEngine::open(
+            MvccConfig::new(tmp.path().join("mvcc.redb"), 42),
+            Arc::default(),
+        )
+        .unwrap();
+        let before = db.export_snapshot().unwrap();
+        db.apply_put(
+            1,
+            1,
+            7,
+            &PutRequest::new(b"key".to_vec(), b"value".to_vec()),
+        )
+        .unwrap();
+        let committed = db.export_snapshot().unwrap();
+        let mut foreign = committed.clone();
+        foreign.cluster_id = 43;
+        foreign.last_included_index = 2;
+        for rejected in [before, foreign] {
+            assert!(db.install_snapshot(&rejected).is_err());
+            assert_eq!(db.export_snapshot().unwrap(), committed);
+        }
+        db.install_snapshot(&committed).unwrap();
+        assert_eq!(db.export_snapshot().unwrap(), committed);
+    }
+
     #[tokio::test]
     async fn windlord_prob_congestion_controller_tick_scale_10_boundaries() {
         let ctrl = Arc::new(ChoCongestionController::new(2, 64));

@@ -193,6 +193,25 @@ mod tests {
             )
         };
         let node = start().unwrap();
+        let response = node
+            .handle_peer_rpc(PeerRpcRequest::InstallSnapshotChunk(SnapshotChunkReq {
+                term: 1,
+                leader_id: 2,
+                last_included_index: 5,
+                last_included_term: 1,
+                offset: 0,
+                data: node.export_snapshot_bytes().unwrap(),
+                done: true,
+            }))
+            .await;
+        assert!(matches!(
+            response,
+            PeerRpcResponse::InstallSnapshotChunk(SnapshotChunkResp {
+                accepted: false,
+                ..
+            })
+        ));
+        assert_eq!(wal.hard_state().commit_index, 0);
         wal.append_and_sync(
             &[WalLogEntry {
                 index: 1,

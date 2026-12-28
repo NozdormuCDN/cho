@@ -439,7 +439,7 @@ pub struct RedbMvccEngine {
     compacted_revision: AtomicU64,
     applied_log_index: AtomicU64,
     applied_log_term: AtomicU64,
-    cluster_id: AtomicU64,
+    cluster_id: u64,
     unsynced_commits: AtomicU64,
     durable_checkpoint_interval: u64,
 }
@@ -548,7 +548,7 @@ impl RedbMvccEngine {
             compacted_revision: AtomicU64::new(meta.compacted_revision),
             applied_log_index: AtomicU64::new(meta.applied_log_index),
             applied_log_term: AtomicU64::new(meta.applied_log_term),
-            cluster_id: AtomicU64::new(meta.cluster_id),
+            cluster_id: meta.cluster_id,
             unsynced_commits: AtomicU64::new(0),
             durable_checkpoint_interval: cfg.durable_checkpoint_interval.max(1),
         })
@@ -574,8 +574,8 @@ impl RedbMvccEngine {
 
     /// Returns the cluster ID persisted in `META`.
     #[must_use]
-    pub fn cluster_id(&self) -> u64 {
-        self.cluster_id.load(Ordering::Acquire)
+    pub const fn cluster_id(&self) -> u64 {
+        self.cluster_id
     }
 
     /// Returns the current MVCC store revision (`>= 1`).
@@ -2198,6 +2198,29 @@ impl RedbMvccEngine {
     /// Returns [`StorageError`] on `redb` transaction or cipher failure.
     pub fn install_snapshot(&self, snap: &MvccSnapshotData) -> Result<(), StorageError> {
         let mut committed = self.write_gate.lock();
+        if snap.cluster_id != committed.cluster_id
+            || snap.last_included_index < committed.applied_log_index
+            || snap.last_included_term < committed.applied_log_term
+            || snap.current_revision < committed.current_revision
+            || snap.compacted_revision > snap.current_revision
+        {
+            return Err(StorageError::Integrity(
+                "incompatible or stale MVCC snapshot".to_owned(),
+            ));
+        }
+        if snap.last_included_index == committed.applied_log_index
+            && committed.applied_log_index != 0
+        {
+            if snap.last_included_term != committed.applied_log_term
+                || snap.current_revision != committed.current_revision
+                || snap.members != self.load_persisted_members()?.unwrap_or_default()
+            {
+                return Err(StorageError::Integrity(
+                    "conflicting snapshot at applied index".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
         let mut wtxn = self
             .db
             .begin_write()
@@ -2205,9 +2228,32 @@ impl RedbMvccEngine {
         wtxn.set_durability(Durability::Immediate)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
 
-        let _ = wtxn.delete_table(KEY_REVS_TABLE);
-        let _ = wtxn.delete_table(REV_INDEX_TABLE);
-        let _ = wtxn.delete_table(LEASES_TABLE);
+        self.replace_snapshot_tables(&wtxn, snap)?;
+        let meta = PersistedMeta {
+            cluster_id: snap.cluster_id,
+            current_revision: snap.current_revision,
+            compacted_revision: snap.compacted_revision,
+            pruned_up_to_revision: snap.compacted_revision,
+            applied_log_index: snap.last_included_index,
+            applied_log_term: snap.last_included_term,
+        };
+        self.save_meta_and_commit(&mut committed, meta, wtxn)?;
+        self.cache.clear();
+        self.unsynced_commits.store(0, Ordering::Release);
+        Ok(())
+    }
+
+    fn replace_snapshot_tables(
+        &self,
+        wtxn: &WriteTransaction,
+        snap: &MvccSnapshotData,
+    ) -> Result<(), StorageError> {
+        wtxn.delete_table(KEY_REVS_TABLE)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        wtxn.delete_table(REV_INDEX_TABLE)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        wtxn.delete_table(LEASES_TABLE)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
 
         {
             let mut lease_tbl = wtxn
@@ -2289,18 +2335,6 @@ impl RedbMvccEngine {
                 .map_err(|e| StorageError::Redb(e.to_string()))?;
         }
 
-        let meta = PersistedMeta {
-            cluster_id: snap.cluster_id,
-            current_revision: snap.current_revision.max(1),
-            compacted_revision: snap.compacted_revision,
-            pruned_up_to_revision: snap.compacted_revision,
-            applied_log_index: snap.last_included_index,
-            applied_log_term: snap.last_included_term,
-        };
-        self.save_meta_and_commit(&mut committed, meta, wtxn)?;
-        self.cluster_id.store(meta.cluster_id, Ordering::Release);
-        self.cache.clear();
-        self.unsynced_commits.store(0, Ordering::Release);
         Ok(())
     }
 
