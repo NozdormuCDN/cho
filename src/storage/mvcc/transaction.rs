@@ -132,31 +132,15 @@ impl TxnRequest {
         writes.deletes.extend(other.deletes);
         Ok(writes)
     }
-
-    #[cfg(feature = "raft")]
-    pub(crate) fn requires_resolution(&self) -> bool {
-        self.compares
-            .iter()
-            .any(|cmp| cmp.target == CompareTarget::Lease)
-            || self.success.iter().chain(&self.failure).any(|op| match op {
-                TxnOp::Txn(_) => true,
-                TxnOp::Range(req) => {
-                    req.revision != 0 || req.options != crate::proto::RangeOptions::default()
-                }
-                _ => false,
-            })
-    }
 }
 
-struct Transaction<'a> {
+struct Transaction {
     base: PersistedMeta,
-    replay: bool,
-    resolved: Option<&'a mut Vec<TxnOp>>,
     history: Vec<StoredRevEvent>,
     events: Vec<WatchEvent>,
 }
 
-impl Transaction<'_> {
+impl Transaction {
     fn visible(&self) -> u64 {
         self.base.current_revision + u64::from(!self.history.is_empty())
     }
@@ -181,48 +165,6 @@ impl RedbMvccEngine {
         req: &TxnRequest,
     ) -> Result<(TxnResponse, Option<CommittedWatchBatch>), StorageError> {
         req.validate()?;
-        self.execute_transaction(log_index, log_term, member_id, req, false, None)
-    }
-
-    #[cfg(feature = "raft")]
-    pub(crate) fn replay_txn(
-        &self,
-        log_index: u64,
-        log_term: u64,
-        member_id: u64,
-        req: &TxnRequest,
-    ) -> Result<(TxnResponse, Option<CommittedWatchBatch>), StorageError> {
-        self.execute_transaction(log_index, log_term, member_id, req, true, None)
-    }
-
-    #[cfg(feature = "raft")]
-    pub(crate) fn resolve_txn(
-        &self,
-        log_term: u64,
-        member_id: u64,
-        req: &TxnRequest,
-    ) -> Result<(TxnResponse, TxnRequest), StorageError> {
-        let mut resolved = TxnRequest::default();
-        let (response, _) = self.execute_transaction(
-            0,
-            log_term,
-            member_id,
-            req,
-            false,
-            Some(&mut resolved.success),
-        )?;
-        Ok((response, resolved))
-    }
-
-    fn execute_transaction(
-        &self,
-        log_index: u64,
-        log_term: u64,
-        member_id: u64,
-        req: &TxnRequest,
-        replay: bool,
-        resolved: Option<&mut Vec<TxnOp>>,
-    ) -> Result<(TxnResponse, Option<CommittedWatchBatch>), StorageError> {
         let mut committed = self.write_gate.lock();
         let mut meta = *committed;
         if log_index != 0 && log_index <= meta.applied_log_index {
@@ -240,8 +182,6 @@ impl RedbMvccEngine {
         let wtxn = self.begin_amortized_write()?;
         let mut txn = Transaction {
             base: meta,
-            replay,
-            resolved,
             history: Vec::new(),
             events: Vec::new(),
         };
@@ -254,9 +194,6 @@ impl RedbMvccEngine {
             succeeded,
             responses,
         };
-        if txn.resolved.is_some() {
-            return Ok((response, None));
-        }
         if !txn.history.is_empty() {
             let mut rev_tbl = wtxn
                 .open_table(REV_INDEX_TABLE)
@@ -282,7 +219,7 @@ impl RedbMvccEngine {
         &self,
         wtxn: &WriteTransaction,
         req: &TxnRequest,
-        txn: &mut Transaction<'_>,
+        txn: &mut Transaction,
         depth: usize,
     ) -> Result<(bool, Vec<TxnOpResponse>), StorageError> {
         if depth > 16 {
@@ -291,11 +228,7 @@ impl RedbMvccEngine {
             ));
         }
         let candidate_rev = txn.base.current_revision + 1;
-        let visible_rev = if txn.replay {
-            txn.visible()
-        } else {
-            txn.base.current_revision
-        };
+        let visible_rev = txn.base.current_revision;
         let succeeded = self.evaluate_compares_in_wtxn(wtxn, visible_rev, &req.compares)?;
         let ops = if succeeded {
             &req.success
@@ -306,18 +239,9 @@ impl RedbMvccEngine {
         let mut responses = Vec::with_capacity(ops.len());
         for op in ops {
             let cur_vis = txn.visible();
-            if let Some(ops) = &mut txn.resolved
-                && matches!(op, TxnOp::Put(_) | TxnOp::DeleteRange(_))
-            {
-                ops.push(op.clone());
-            }
             match op {
                 TxnOp::Range(r_req) => {
-                    let target_rev = if txn.replay && r_req.revision != 0 {
-                        r_req.revision
-                    } else {
-                        txn.base.resolve_revision(r_req.revision, cur_vis)?
-                    };
+                    let target_rev = txn.base.resolve_revision(r_req.revision, cur_vis)?;
                     let tbl = wtxn
                         .open_table(KEY_REVS_TABLE)
                         .map_err(|e| StorageError::Redb(e.to_string()))?;

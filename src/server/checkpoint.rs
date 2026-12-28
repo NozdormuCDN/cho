@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 use super::{ChoDaemonToml, ChoError, config};
 use crate::client::ChoClient;
 use crate::proto::{ClusterMember, KeyValue, MaintenanceStatus, RangeRequest};
-use crate::raft::RaftCommand;
+use crate::raft::LogPayload;
 use crate::storage::mvcc::READABLE_FORMATS;
 use crate::storage::{StorageError, ValueCipher, mvcc::checkpoint, wal};
 
@@ -125,7 +125,7 @@ impl Checkpoint {
             meta.applied_log_index,
             meta.applied_log_term,
             |bytes| {
-                let (_, trailing) = postcard::take_from_bytes::<RaftCommand>(bytes)?;
+                let (_, trailing) = postcard::take_from_bytes::<LogPayload>(bytes)?;
                 if !trailing.is_empty() {
                     return Err(StorageError::Integrity(
                         "unrecognized Raft command data".to_owned(),

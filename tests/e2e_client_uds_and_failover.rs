@@ -244,7 +244,6 @@ async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encry
     }
 
     // Simulate sudden power loss before amortized `redb` checkpoint by restoring `stale_mvcc.redb`
-    // (which only has applied_log_index == 10, missing log entries 11..=35 that live only in `wal/`!).
     fs::copy(&stale_redb_copy, data_dir.join("mvcc.redb")).unwrap();
 
     // Phase 3: restart node -> RegionWal replay MUST deterministically restore all 35 keys & revisions!
@@ -253,7 +252,8 @@ async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encry
 
     let st = client.status().await.unwrap();
     assert_eq!(st.header.revision, 36);
-    assert_eq!(st.raft_applied_index, 35);
+    assert_eq!(st.raft_applied_index, 38);
+    assert_eq!(st.raft_index, st.raft_applied_index);
 
     let secrets = client
         .range(RangeRequest::prefix(b"/registry/secrets/default/".to_vec()))

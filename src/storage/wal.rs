@@ -17,7 +17,7 @@ use crate::storage::congestion::ChoCongestionController;
 use crate::storage::error::StorageError;
 
 /// 4-byte magic prefix on every 28-byte WAL frame header.
-pub const WAL_MAGIC: [u8; 4] = *b"CHOW";
+pub const WAL_MAGIC: [u8; 4] = *b"CHO2";
 
 /// Exact byte size of every WAL record header (`28 B`).
 pub const WAL_HEADER_LEN: usize = 28;
@@ -61,15 +61,37 @@ impl IoFault {
     }
 }
 
-/// Persistent Raft hard state stored inside [`RegionWal`].
+pub(crate) type LeaderId = openraft::impls::leader_id_std::LeaderId<u64, u64>;
+pub(crate) type Term = <LeaderId as openraft::vote::RaftLeaderId>::Committed;
+pub(crate) type LogId = openraft::LogId<Term>;
+
+#[doc = "Durable progress of a single Raft group."]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalHardState {
-    /// Current Raft election term.
-    pub term: u64,
-    /// Candidate voted for in `term`, if any.
-    pub voted_for: Option<u64>,
-    /// Highest known committed log index.
-    pub commit_index: u64,
+    #[doc = "Latest accepted vote, including quorum confirmation."]
+    pub vote: Option<openraft::Vote<LeaderId>>,
+    #[doc = "Last quorum-committed entry."]
+    pub committed: Option<LogId>,
+    #[doc = "Last entry covered by a durable snapshot and removed from the log."]
+    pub purged: Option<LogId>,
+}
+
+impl WalHardState {
+    pub(crate) fn term(self) -> u64 {
+        self.vote.map_or(0, |v| v.leader_id.term)
+    }
+
+    pub(crate) fn durable_position(self) -> (u64, u64) {
+        self.committed
+            .into_iter()
+            .chain(self.purged)
+            .max_by_key(|log| log.index)
+            .map_or((0, 0), |log| (log.index + 1, log.leader_id.term))
+    }
+
+    pub(crate) fn commit_index(self) -> u64 {
+        self.committed.map_or(0, |id| id.index + 1)
+    }
 }
 
 /// Persistent Raft log entry stored inside [`RegionWal`].
@@ -108,6 +130,41 @@ struct WalIndex {
 }
 
 impl WalIndex {
+    fn recover(&mut self) -> Result<(), StorageError> {
+        let state = self.hard_state;
+        if [state.purged, state.committed]
+            .into_iter()
+            .flatten()
+            .any(|log| log.index == u64::MAX)
+        {
+            return Err(StorageError::Integrity("invalid WAL position".to_owned()));
+        }
+        if let Some(log) = state.purged {
+            self.advance_floor(log.index + 1, log.leader_id.term);
+        }
+        let mut last = (self.compacted_index, self.compacted_term);
+        for (&index, entry) in &self.entries {
+            if last.0.checked_add(1) != Some(index) || entry.term < last.1 {
+                return Err(StorageError::Integrity(
+                    "nonconsecutive WAL history".to_owned(),
+                ));
+            }
+            last = (index, entry.term);
+        }
+        let (index, term) = state.durable_position();
+        let stored_term = if index == self.compacted_index {
+            Some(self.compacted_term)
+        } else {
+            self.entries.get(&index).map(|entry| entry.term)
+        };
+        if stored_term != Some(term) {
+            return Err(StorageError::Integrity(
+                "missing or conflicting committed log".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn advance_floor(&mut self, index: u64, term: u64) {
         if index >= self.compacted_index {
             self.compacted_index = index;
@@ -209,6 +266,7 @@ impl RegionWal {
             active_offset = valid_end;
         }
 
+        index.recover()?;
         let wal = Self {
             dir,
             segment_size_bytes: seg_size,
@@ -245,6 +303,11 @@ impl RegionWal {
     #[must_use]
     pub fn hard_state(&self) -> WalHardState {
         self.index.read().hard_state
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) fn first_index(&self) -> Option<u64> {
+        self.index.read().entries.first_key_value().map(|(i, _)| *i)
     }
 
     /// Sets the compacted snapshot floor `(index, term)` for log queries after snapshot install.
@@ -325,11 +388,15 @@ impl RegionWal {
     ) -> Result<(), StorageError> {
         if let Some(next) = hard_state {
             let prev = w.staged_hard_state.unwrap_or_else(|| self.hard_state());
-            if next.term < prev.term
-                || next.commit_index < prev.commit_index
-                || (next.term == prev.term
-                    && prev.voted_for.is_some()
-                    && next.voted_for != prev.voted_for)
+            let advances = |before: Option<LogId>, after: Option<LogId>| {
+                before == after
+                    || (after > before && after.map(|id| id.index) > before.map(|id| id.index))
+            };
+            if !matches!(
+                next.vote.partial_cmp(&prev.vote),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            ) || !advances(prev.committed, next.committed)
+                || !advances(prev.purged, next.purged)
             {
                 return Err(StorageError::InvalidArgument(
                     "conflicting WAL hard state".to_owned(),
@@ -361,8 +428,8 @@ impl RegionWal {
             let encoded_hs = postcard::to_stdvec(&hs)?;
             let frame = encode_frame(
                 RECORD_HARD_STATE,
-                hs.term,
-                u32::try_from(hs.commit_index & 0xFFFF_FFFF).unwrap_or(0),
+                hs.term(),
+                u32::try_from(hs.commit_index() & 0xFFFF_FFFF).unwrap_or(0),
                 &encoded_hs,
             )?;
             self.reserve_frame(w, frame.len())?;
@@ -406,7 +473,12 @@ impl RegionWal {
     pub fn truncate_from(&self, from_index: u64) -> Result<(), StorageError> {
         self.with_writer(|w| {
             self.flush_locked(w)?;
-            if from_index <= self.hard_state().commit_index.max(self.compacted_floor().0) {
+            if from_index
+                <= self
+                    .hard_state()
+                    .commit_index()
+                    .max(self.compacted_floor().0)
+            {
                 return Err(StorageError::InvalidArgument(
                     "cannot truncate a committed WAL entry".to_owned(),
                 ));
@@ -464,7 +536,7 @@ impl RegionWal {
         for (expected_idx, loc) in (start_index..).zip(locs) {
             let entry = read_and_verify_entry(&loc, &self.dir)?;
             if entry.index != expected_idx {
-                break;
+                return Err(StorageError::Integrity("gap in WAL".to_owned()));
             }
             bytes_acc = bytes_acc.saturating_add(entry.payload.len());
             out.push(entry);
@@ -781,10 +853,7 @@ enum Recovery {
     RepairTail,
     Closed,
     #[cfg(feature = "server")]
-    Verify {
-        index: u64,
-        check_command: fn(&[u8]) -> Result<(), StorageError>,
-    },
+    Verify(fn(&[u8]) -> Result<(), StorageError>),
 }
 
 #[cfg(feature = "server")]
@@ -808,24 +877,15 @@ pub(crate) fn verify_checkpoint(
             &Arc::new(file),
             &path,
             &mut wal,
-            Recovery::Verify {
-                index,
-                check_command,
-            },
+            Recovery::Verify(check_command),
         )?;
     }
+    wal.recover()?;
     let state = wal.hard_state;
-    if index == 0
-        || state.commit_index != index
-        || state.term < term
-        || wal
-            .entries
-            .get(&index)
-            .is_some_and(|entry| entry.term != term)
-    {
+    if index == 0 || state.durable_position() != (index, term) || state.term() < term {
         return Err(StorageError::Integrity(format!(
-            "WAL commit {} does not match MVCC position {index} in term {term}",
-            state.commit_index
+            "WAL position {:?} does not match MVCC position {index} in term {term}",
+            state.durable_position()
         )));
     }
     Ok(())
@@ -875,6 +935,9 @@ fn recover_segment(
         ]);
         let total_len = (WAL_HEADER_LEN as u64).saturating_add(u64::from(payload_len));
         let next = offset.saturating_add(total_len);
+        if hdr.starts_with(b"CHOW") {
+            return Err(StorageError::Integrity("epoch-one WAL".to_owned()));
+        }
         if hdr[..4] != WAL_MAGIC || next > file_len {
             torn_tail(offset, next)?;
             break;
@@ -893,16 +956,11 @@ fn recover_segment(
             RECORD_LOG_ENTRY => {
                 let decoded = postcard::from_bytes::<WalLogEntry>(&payload)?;
                 #[cfg(feature = "server")]
-                if let Recovery::Verify {
-                    index,
-                    check_command,
-                } = mode
-                {
+                if let Recovery::Verify(check_command) = mode {
                     check_command(&decoded.payload)?;
-                    if decoded.index != index {
-                        offset += total_len;
-                        continue;
-                    }
+                }
+                if decoded.index != index_or_term {
+                    return Err(StorageError::Integrity("WAL index mismatch".to_owned()));
                 }
                 wal.entries.insert(
                     decoded.index,
@@ -949,10 +1007,44 @@ mod tests {
 
     fn state(commit_index: u64) -> WalHardState {
         WalHardState {
-            term: 3,
-            voted_for: Some(7),
-            commit_index,
+            vote: Some(openraft::Vote::new_committed(3, 7)),
+            committed: commit_index
+                .checked_sub(1)
+                .map(|i| LogId::new_term_index(3, i)),
+            purged: None,
         }
+    }
+
+    #[test]
+    fn recovery_requires_a_contiguous_log_and_the_committed_term() {
+        for entries in [vec![entry(1), entry(3)], vec![entry(1), entry(2), entry(3)]] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || RegionWal::open(dir.path(), 4096, Arc::default());
+            let wal = open().unwrap();
+            let mut progress = state(3);
+            if entries.len() == 3 {
+                progress.committed = Some(LogId::new_term_index(2, 2));
+            }
+            wal.append_and_sync(&entries, Some(progress)).unwrap();
+            drop(wal);
+            assert!(matches!(open(), Err(StorageError::Integrity(_))));
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn checkpoint_accepts_a_committed_snapshot_ahead_of_local_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = RegionWal::open(dir.path(), 4096, Arc::default()).unwrap();
+        let progress = WalHardState {
+            purged: Some(LogId::new_term_index(3, 8)),
+            ..state(1)
+        };
+        wal.append_and_sync(&[entry(1)], Some(progress)).unwrap();
+        drop(wal);
+        verify_checkpoint(dir.path(), 9, 3, |_| Ok(())).unwrap();
+        assert!(verify_checkpoint(dir.path(), 9, 2, |_| Ok(())).is_err());
+        assert!(verify_checkpoint(dir.path(), 1, 3, |_| Ok(())).is_err());
     }
 
     #[test]
@@ -974,7 +1066,7 @@ mod tests {
             let recovered = open();
             assert_eq!(recovered.read_entry(1).unwrap(), Some(entry(1)));
             if uncertain {
-                assert!(matches!(recovered.hard_state().commit_index, 1 | 2));
+                assert!(matches!(recovered.hard_state().commit_index(), 1 | 2));
             } else {
                 assert_eq!(recovered.hard_state(), state(1));
             }
@@ -1048,7 +1140,7 @@ mod tests {
             wal.append_and_sync(
                 &[],
                 Some(WalHardState {
-                    voted_for: Some(9),
+                    vote: Some(openraft::Vote::new(3, 9)),
                     ..state(1)
                 })
             )

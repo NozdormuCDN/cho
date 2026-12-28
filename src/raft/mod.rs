@@ -1,9 +1,14 @@
-//! Pure-Rust Raft consensus engine, linearizable `ReadIndex`, zero-gap `WatchHub`, and `:2380`
-//! native QUIC mTLS peer transport powered by `windlord::quinn` (`SSCP-PROB`, high-BDP `32 MiB`
-//! window, pipelined `AppendEntries`, and `BudgetPacer`-paced `InstallSnapshot`).
-
+mod log;
+#[cfg(test)]
+mod log_tests;
+mod network;
+#[doc = "Client-facing requests and membership management."]
 pub mod node;
+mod state;
+#[cfg(test)]
+mod state_tests;
 pub mod tls;
+#[doc = "Windlord QUIC transport for `OpenRaft` peers."]
 pub mod transport;
 pub mod types;
 pub mod watch;
@@ -15,12 +20,10 @@ pub use tls::{
     build_quic_mtls_client_config, build_quic_mtls_server_config, configure_peer_tcp_socket,
     parse_cert_chain, parse_private_key,
 };
-pub use transport::{PEER_RPC_PATH, PeerClient, spawn_peer_server};
-pub use types::{
-    AppendEntriesReq, AppendEntriesResp, AppliedOutcome, PeerRpcRequest, PeerRpcResponse,
-    RaftCommand, RaftConfig, RaftError, RaftRole, RaftTlsMaterial, ReplicatedEntry,
-    SnapshotChunkReq, SnapshotChunkResp, VoteReq, VoteResp,
-};
+pub use transport::{PeerClient, spawn_peer_server};
+pub use types::{AppliedOutcome, RaftCommand, RaftConfig, RaftError, RaftRole, RaftTlsMaterial};
+#[cfg(feature = "server")]
+pub(crate) type LogPayload = openraft::type_config::alias::PayloadOf<log::RaftTypes>;
 pub use watch::{WatchHub, WatchSubscription};
 
 #[cfg(test)]
@@ -61,11 +64,11 @@ mod tests {
         }
     }
 
-    pub(super) fn single_node(dir: &tempfile::TempDir) -> Arc<RaftNode> {
-        single_node_with_tls(dir, &test_tls_material())
+    pub(super) async fn single_node(dir: &tempfile::TempDir) -> Arc<RaftNode> {
+        single_node_with_tls(dir, &test_tls_material()).await
     }
 
-    pub(super) fn single_node_with_tls(
+    pub(super) async fn single_node_with_tls(
         dir: &tempfile::TempDir,
         tls: &RaftTlsMaterial,
     ) -> Arc<RaftNode> {
@@ -90,90 +93,44 @@ mod tests {
             tls,
             bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
         )
+        .await
         .unwrap()
     }
 
     #[tokio::test]
-    async fn transaction_rejections_preserve_the_applied_prefix_and_epoch_one_replay() {
+    async fn transaction_rejections_preserve_the_applied_prefix_after_restart() {
         use crate::proto::{ChoWireError, TxnOp, TxnRequest};
-        use crate::storage::{WalHardState, WalLogEntry};
-
         let tmp = tempdir().unwrap();
-        let congestion = Arc::new(ChoCongestionController::default());
-        let wal =
-            Arc::new(RegionWal::open(tmp.path().join("wal"), 4096, congestion.clone()).unwrap());
-        let mvcc = Arc::new(
-            RedbMvccEngine::open(
-                MvccConfig::new(tmp.path().join("db"), 42),
-                congestion.clone(),
-            )
-            .unwrap(),
-        );
+        let node = single_node(&tmp).await;
         let put = TxnOp::Put(PutRequest::new(b"marker".to_vec(), vec![1]));
+        let request = |success| {
+            RaftCommand::Txn(TxnRequest {
+                success,
+                ..TxnRequest::default()
+            })
+        };
+        let before = node.mvcc().applied_position().0;
+        assert!(matches!(
+            node.propose_command(request(vec![put.clone(), put.clone()]))
+                .await,
+            Err(ChoWireError::InvalidArgument(_))
+        ));
+        assert_eq!(node.wal().last_index_and_term().0, before);
         let future = TxnOp::Range(RangeRequest {
             revision: 10,
             ..RangeRequest::point(b"marker".to_vec())
         });
-        let request = |ops| {
-            RaftCommand::Txn(TxnRequest {
-                success: ops,
-                ..TxnRequest::default()
-            })
-        };
-        let legacy = request(vec![put.clone(), future.clone()]);
-        wal.append_and_sync(
-            &[WalLogEntry {
-                index: 1,
-                term: 1,
-                payload: postcard::to_stdvec(&legacy).unwrap(),
-            }],
-            Some(WalHardState {
-                term: 1,
-                voted_for: Some(1),
-                commit_index: 1,
-            }),
-        )
-        .unwrap();
-        let node = RaftNode::start(
-            RaftConfig {
-                cluster_id: 42,
-                ..RaftConfig::default()
-            },
-            wal,
-            mvcc,
-            congestion,
-            &test_tls_material(),
-            bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(node.mvcc().current_revision(), 2);
-        let invalid = node
-            .propose_command(request(vec![put.clone(), put.clone()]))
-            .await;
-        assert!(matches!(invalid, Err(ChoWireError::InvalidArgument(_))));
-        assert_eq!(node.wal().last_index_and_term().0, 1);
-        let result = node.propose_command(legacy).await;
-        assert!(matches!(result, Err(ChoWireError::FutureRevision { .. })));
-        assert_eq!(node.mvcc().applied_position().0, 2);
-        assert_eq!(node.mvcc().current_revision(), 2);
-        assert_eq!(
-            node.mvcc().changes_in_revision_range(2, 3).unwrap().len(),
-            1
-        );
-        let valid = TxnOp::Range(RangeRequest {
-            revision: 2,
-            ..RangeRequest::point(b"marker".to_vec())
-        });
-        let result = node
-            .propose_command(request(vec![put.clone(), valid]))
-            .await
-            .unwrap();
-        assert!(
-            matches!(result,AppliedOutcome::Txn(resp) if resp.responses.len()==2 && resp.header.revision==3)
-        );
-        let persisted = node.wal().read_entry(3).unwrap().unwrap();
-        let cmd: RaftCommand = postcard::from_bytes(&persisted.payload).unwrap();
-        assert_eq!(cmd, request(vec![put]));
+        assert!(matches!(
+            node.propose_command(request(vec![put, future])).await,
+            Err(ChoWireError::FutureRevision { .. })
+        ));
+        assert_eq!(node.mvcc().applied_position().0, before + 1);
+        assert_eq!(node.mvcc().current_revision(), 1);
+        node.shutdown().await.unwrap();
+        drop(node);
+        let node = single_node(&tmp).await;
+        assert_eq!(node.mvcc().current_revision(), 1);
+        assert_eq!(node.mvcc().changes_in_revision_range(2, 3).unwrap(), []);
         node.shutdown().await.unwrap();
     }
 
@@ -205,7 +162,9 @@ mod tests {
             ..RaftConfig::default()
         };
 
-        let node = RaftNode::start(cfg, wal, mvcc, cong, &tls, peer_udp).unwrap();
+        let node = RaftNode::start(cfg, wal, mvcc, cong, &tls, peer_udp)
+            .await
+            .unwrap();
         assert_eq!(node.role(), RaftRole::Leader);
 
         for i in 1..=3u64 {
@@ -272,113 +231,12 @@ mod tests {
         ));
         node.shutdown().await.unwrap();
         let stopped = node.wal().hard_state();
-        assert_eq!(node.mvcc().applied_position().0, stopped.commit_index);
+        assert_eq!(node.mvcc().applied_position().0, stopped.commit_index());
         let rejected = node.propose_command(RaftCommand::Noop).await;
         assert_eq!(node.wal().hard_state(), stopped);
         assert!(matches!(
             rejected,
             Err(crate::proto::ChoWireError::Unavailable(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn shutdown_seals_the_last_committed_entry_and_replay_rejects_a_gap() {
-        use crate::storage::{WalHardState, WalLogEntry};
-
-        let tmp = tempdir().unwrap();
-        let congestion = Arc::new(ChoCongestionController::default());
-        let wal =
-            Arc::new(RegionWal::open(tmp.path().join("wal"), 4096, congestion.clone()).unwrap());
-        let mvcc = Arc::new(
-            RedbMvccEngine::open(
-                MvccConfig::new(tmp.path().join("mvcc.redb"), 42),
-                congestion.clone(),
-            )
-            .unwrap(),
-        );
-        let start = || {
-            RaftNode::start(
-                RaftConfig {
-                    cluster_id: 42,
-                    ..RaftConfig::default()
-                },
-                wal.clone(),
-                mvcc.clone(),
-                congestion.clone(),
-                &test_tls_material(),
-                bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
-            )
-        };
-        let node = start().unwrap();
-        let response = node
-            .handle_peer_rpc(PeerRpcRequest::InstallSnapshotChunk(SnapshotChunkReq {
-                term: 1,
-                leader_id: 2,
-                last_included_index: 5,
-                last_included_term: 1,
-                offset: 0,
-                data: node.export_snapshot_bytes().unwrap(),
-                done: true,
-            }))
-            .await;
-        assert!(matches!(
-            response,
-            PeerRpcResponse::InstallSnapshotChunk(SnapshotChunkResp {
-                accepted: false,
-                ..
-            })
-        ));
-        assert_eq!(wal.hard_state().commit_index, 0);
-        wal.append_and_sync(
-            &[WalLogEntry {
-                index: 1,
-                term: 1,
-                payload: postcard::to_stdvec(&RaftCommand::Put(PutRequest::new(
-                    b"probe".to_vec(),
-                    b"v".to_vec(),
-                )))
-                .unwrap(),
-            }],
-            None,
-        )
-        .unwrap();
-        node.handle_peer_rpc(PeerRpcRequest::ReadQuorumPing {
-            term: 2,
-            leader_id: 2,
-            read_seq: 1,
-            commit_index: 1,
-        })
-        .await;
-        assert_eq!(node.maintenance_status().raft_applied_index, 0);
-        assert_eq!(wal.hard_state().commit_index, 0);
-        let response = node
-            .handle_peer_rpc(PeerRpcRequest::AppendEntries(AppendEntriesReq {
-                term: 2,
-                leader_id: 2,
-                leader_client_urls: Vec::new(),
-                prev_log_index: 1,
-                prev_log_term: 1,
-                entries: Vec::new(),
-                leader_commit: 1,
-            }))
-            .await;
-        assert!(matches!(
-            response,
-            PeerRpcResponse::AppendEntries(AppendEntriesResp { success: true, .. })
-        ));
-        node.shutdown().await.unwrap();
-        assert_eq!(wal.hard_state().commit_index, 1);
-        assert_eq!(mvcc.applied_position(), (1, 1));
-        assert_eq!(mvcc.current_revision(), 2);
-        wal.append_and_sync(
-            &[],
-            Some(WalHardState {
-                commit_index: 2,
-                ..wal.hard_state()
-            }),
-        )
-        .unwrap();
-        assert!(start().is_err());
-        assert_eq!(wal.hard_state().commit_index, 2);
     }
 }

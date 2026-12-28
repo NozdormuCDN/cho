@@ -1,16 +1,54 @@
 use super::{
-    AppliedOutcome, Arc, ChoFastResponse, ChoWireError, Duration, Instant, LeaseGrantRequest,
+    AppliedOutcome, Arc, ChoFastResponse, ChoWireError, Duration, LeaseGrantRequest,
     LeaseKeepAliveRequest, LeaseKeepAliveResponse, LeaseTimeToLiveRequest, LeaseTimeToLiveResponse,
-    LeaseTimerEntry, RaftCommand, RaftCore, RaftNode, RaftRole, watch,
+    RaftCommand, RaftNode, watch,
 };
 use crate::storage::StoredLease;
+use std::{collections::BTreeMap, time::Instant};
 
-impl RaftCore {
-    pub(super) fn register_lease(&mut self, id: i64, ttl: i64, grant_index: u64) {
+pub(in crate::raft) struct Timer {
+    pub(super) expires_at: Instant,
+    granted_ttl: i64,
+    pub(in crate::raft) grant_index: u64,
+    pub(super) closing: bool,
+}
+
+pub(in crate::raft) struct Leases {
+    pub(in crate::raft) timers: BTreeMap<i64, Timer>,
+    next_lease_seq: u64,
+    term: u64,
+}
+
+impl Leases {
+    pub(in crate::raft) fn restore(member: u64, leases: Vec<StoredLease>) -> Self {
+        let mut book = Self {
+            timers: BTreeMap::new(),
+            next_lease_seq: (member << 40) | 1,
+            term: 0,
+        };
+        for lease in leases {
+            book.register(lease.id, lease.granted_ttl, lease.grant_index);
+        }
+        book
+    }
+
+    pub(super) fn take_over(&mut self, term: u64) {
+        if self.term == term {
+            return;
+        }
+        self.term = term;
+        for timer in self.timers.values_mut() {
+            timer.expires_at =
+                Instant::now() + Duration::from_secs(timer.granted_ttl.cast_unsigned());
+            timer.closing = false;
+        }
+    }
+
+    pub(in crate::raft) fn register(&mut self, id: i64, ttl: i64, grant_index: u64) {
         let granted_ttl = ttl.max(1);
-        self.leases.insert(
+        self.timers.insert(
             id,
-            LeaseTimerEntry {
+            Timer {
                 expires_at: Instant::now() + Duration::from_secs(granted_ttl.cast_unsigned()),
                 granted_ttl,
                 grant_index,
@@ -20,13 +58,6 @@ impl RaftCore {
         self.next_lease_seq = self
             .next_lease_seq
             .max(id.cast_unsigned().saturating_add(1));
-    }
-
-    pub(super) fn restore_leases(&mut self, leases: Vec<StoredLease>, grant_index: u64) {
-        self.leases.clear();
-        for lease in leases {
-            self.register_lease(lease.id, lease.granted_ttl, grant_index);
-        }
     }
 }
 
@@ -39,7 +70,7 @@ impl RaftNode {
         let id = if req.id != 0 {
             req.id
         } else {
-            let mut c = self.core.lock();
+            let mut c = self.machine.leases.lock();
             let allocated = i64::try_from(c.next_lease_seq & 0x7FFF_FFFF_FFFF_FFFF).unwrap_or(1);
             c.next_lease_seq = c.next_lease_seq.saturating_add(1);
             allocated
@@ -60,14 +91,13 @@ impl RaftNode {
         req: LeaseKeepAliveRequest,
     ) -> Result<ChoFastResponse, ChoWireError> {
         let term = self.current_term();
-        let index = self.confirm_read_index().await?;
-        self.wait_applied(index).await?;
-        let mut core = self.core.lock();
-        if core.role != RaftRole::Leader || core.current_term != term || *self.shutdown_tx.borrow()
-        {
-            return Err(Self::not_leader_error_locked(&core));
+        self.confirm_read_index().await?;
+        let mut core = self.machine.leases.lock();
+        if !self.is_leader() || self.current_term() != term || *self.shutdown_tx.borrow() {
+            return Err(self.not_leader_error());
         }
-        let ttl = if let Some(timer) = core.leases.get_mut(&req.id) {
+        core.take_over(term);
+        let ttl = if let Some(timer) = core.timers.get_mut(&req.id) {
             if timer.closing {
                 return Err(ChoWireError::Unavailable(
                     "lease removal in progress".to_owned(),
@@ -80,9 +110,11 @@ impl RaftNode {
             0
         };
         Ok(ChoFastResponse::LeaseKeepAlive(LeaseKeepAliveResponse {
-            header: self
-                .mvcc
-                .make_header(self.cfg.node_id, term, self.mvcc.current_revision()),
+            header: self.machine.mvcc.make_header(
+                self.cfg.node_id,
+                term,
+                self.machine.mvcc.current_revision(),
+            ),
             id: req.id,
             ttl,
         }))
@@ -92,14 +124,17 @@ impl RaftNode {
         self: &Arc<Self>,
         req: LeaseTimeToLiveRequest,
     ) -> Result<ChoFastResponse, ChoWireError> {
-        let idx = self.confirm_read_index().await?;
-        self.wait_applied(idx).await?;
+        self.confirm_read_index().await?;
 
-        let stored = self.mvcc.get_lease(req.id).map_err(|e| e.to_wire_error())?;
-        let header = self.mvcc.make_header(
+        let stored = self
+            .machine
+            .mvcc
+            .get_lease(req.id)
+            .map_err(|e| e.to_wire_error())?;
+        let header = self.machine.mvcc.make_header(
             self.cfg.node_id,
             self.current_term(),
-            self.mvcc.current_revision(),
+            self.machine.mvcc.current_revision(),
         );
 
         let Some(lease) = stored else {
@@ -113,8 +148,8 @@ impl RaftNode {
         };
 
         let rem_ttl = {
-            let c = self.core.lock();
-            c.leases.get(&req.id).map_or(lease.granted_ttl, |t| {
+            let c = self.machine.leases.lock();
+            c.timers.get(&req.id).map_or(lease.granted_ttl, |t| {
                 let now = Instant::now();
                 if t.expires_at <= now {
                     0
@@ -150,31 +185,30 @@ impl RaftNode {
                     }
                 }
                 _ = tick.tick() => {
-                    let candidates: Vec<_> = {
-                        let core = self.core.lock();
-                        let now = Instant::now();
-                        core.leases.iter()
-                            .filter(|(_, timer)| {
-                                core.role == RaftRole::Leader && !timer.closing && now >= timer.expires_at
-                            })
-                            .map(|(&id, timer)| (id, core.current_term, timer.grant_index))
-                            .collect()
-                    };
-                    for (id, term, grant) in candidates {
-                        if *shutdown_rx.borrow() {
-                            return;
+                    let term=self.current_term();
+                    if self.is_leader(){
+                        let takeover={let leases=self.machine.leases.lock();!leases.timers.is_empty() && leases.term!=term};
+                        if takeover && self.confirm_read_index().await.is_ok() && self.current_term()==term && self.is_leader(){
+                            self.machine.leases.lock().take_over(term);
                         }
-                        let _ = self.propose_lease_end(id, term, Some(grant)).await;
+                        let candidates:Vec<_>={
+                            let leases=self.machine.leases.lock();
+                            let now=Instant::now();
+                            leases.timers.iter().filter(|(_,timer)|leases.term==term && !timer.closing && timer.expires_at<=now).map(|(&id,timer)|(id,timer.grant_index)).collect()
+                        };
+                        for (id,grant_index) in candidates {
+                            if *shutdown_rx.borrow() || self.current_term()!=term {break;}
+                            let _=self.propose_command(RaftCommand::ExpireLease{id,grant_index}).await;
+                        }
                     }
-
                     if let Some(delay) = self.congestion.compaction_step_delay(16 * 1024) {
-                        match self.mvcc.compact_step(64) {
+                        match self.machine.mvcc.compact_step(64) {
                             Ok(pruned) if pruned > 0 && !delay.is_zero() => {
                                 tokio::time::sleep(delay.min(Duration::from_millis(20))).await;
                             }
                             Ok(_) => {}
                             Err(error) => {
-                                self.halt(&mut self.core.lock(), error);
+                                self.halt(error);
                                 return;
                             }
                         }

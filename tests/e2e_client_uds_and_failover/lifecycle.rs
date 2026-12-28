@@ -35,7 +35,7 @@ fn reader_contract_requires_both_directions() {
     let dir = tmp.path();
     let manifest = run(dir, &["storage", "manifest"]);
     let current = success(&manifest);
-    assert_eq!(current["writer"], 1);
+    assert_eq!(current["writer"], 2);
     let check = |candidate: &Value| {
         fs::write(dir.join("candidate"), candidate.to_string()).unwrap();
         run(dir, &["storage", "manifest", "--check", "candidate"])
@@ -43,8 +43,8 @@ fn reader_contract_requires_both_directions() {
     assert_eq!(success(&check(&current)), current);
     for (field, value) in [
         ("schema", json!(2)),
-        ("writer", json!(2)),
-        ("readers", json!([2])),
+        ("writer", json!(1)),
+        ("readers", json!([1])),
     ] {
         let mut other = current.clone();
         other[field] = value;
@@ -141,7 +141,7 @@ async fn offline_checkpoint_checks_the_stopped_volume_without_repair_or_creation
     assert_eq!(point["revision"], record.header.revision);
     assert_eq!(point["cluster_id"], 42);
     assert_eq!(point["member_id"], 7);
-    assert_eq!(point["commit_index"], 1);
+    assert_eq!(point["commit_index"], 3);
     assert!(!point.to_string().contains("private-value"));
     let path = dir.join("point");
     fs::write(&path, &captured.stdout).unwrap();
@@ -175,7 +175,7 @@ async fn offline_checkpoint_checks_the_stopped_volume_without_repair_or_creation
 }
 
 #[tokio::test]
-async fn new_and_legacy_formats_open_but_unknown_formats_fail_closed() {
+async fn only_the_openraft_epoch_can_be_opened() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
     let path = write_config(dir);
@@ -204,19 +204,19 @@ async fn new_and_legacy_formats_open_but_unknown_formats_fail_closed() {
             if let Some(version) = value {
                 meta.insert("format", [version].as_slice()).unwrap();
             } else {
-                assert_eq!(meta.remove("format").unwrap().unwrap().value(), &[1]);
+                assert_eq!(meta.remove("format").unwrap().unwrap().value(), &[2]);
             }
         }
         txn.commit().unwrap();
     };
     let config = ChoDaemonToml::from_toml_path(&path).unwrap();
     let proof = cho::server::Checkpoint::capture(&config, KEY).unwrap();
-    change_format(None);
     proof.verify(&config).unwrap();
-    start().await.unwrap().shutdown().await.unwrap();
-    change_format(Some(99));
-    assert!(proof.verify(&config).is_err());
-    assert!(start().await.is_err());
+    for format in [None, Some(1), Some(99)] {
+        change_format(format);
+        assert!(proof.verify(&config).is_err());
+        assert!(start().await.is_err());
+    }
     assert!(!dir.join("run/cho.sock").exists());
 }
 

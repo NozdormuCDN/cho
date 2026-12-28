@@ -3,144 +3,126 @@ use crate::proto::PutRequest;
 use crate::raft::tests::single_node;
 use crate::storage::wal::IoFault;
 
-async fn enqueue(
-    node: &Arc<RaftNode>,
-    count: usize,
-) -> Vec<tokio::task::JoinHandle<Result<AppliedOutcome, ChoWireError>>> {
-    let tasks: Vec<_> = (0..count)
-        .map(|i| {
-            let node = node.clone();
-            tokio::spawn(async move {
-                let put = PutRequest::new(i.to_be_bytes().to_vec(), vec![1]);
-                node.propose_command(RaftCommand::Put(put)).await
-            })
-        })
-        .collect();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while node.proposal_queue.lock().items.len() < count {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    tasks
-}
-
 #[tokio::test]
-async fn proposal_owner_skips_canceled_queue_entries_and_does_not_need_a_producer_to_flush() {
-    let dir = tempfile::tempdir().unwrap();
-    let node = single_node(&dir);
-    let lock = node.proposal_flush_lock.lock().await;
-    let mut tasks = enqueue(&node, 64).await;
-    for task in tasks.drain(..32) {
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-    }
-    drop(lock);
-    let mut revisions = Vec::new();
-    for task in tasks {
-        let AppliedOutcome::Put(result) = task.await.unwrap().unwrap() else {
-            panic!()
-        };
-        revisions.push(result.header.revision);
-    }
-    revisions.sort_unstable();
-    assert_eq!(revisions, (2..=33).collect::<Vec<_>>());
-    assert_eq!(node.wal.hard_state().commit_index, 32);
-    assert!(node.core.lock().waiters.is_empty());
-    node.shutdown().await.unwrap();
-}
+async fn follower_persistence_failures_cannot_acknowledge_votes_or_appends() {
+    use crate::raft::log::{Entry, Vote, id};
+    use crate::raft::{bind_tuned_peer_udp_socket, tests::test_tls_material};
+    use crate::storage::MvccConfig;
+    use openraft::entry::RaftEntry;
+    use openraft::raft::{AppendEntriesRequest, VoteRequest};
 
-#[tokio::test]
-async fn proposal_stop_resolves_pending_requests_before_the_drain_lock_is_available() {
-    let dir = tempfile::tempdir().unwrap();
-    let node = single_node(&dir);
-    let lock = node.proposal_flush_lock.lock().await;
-    let tasks = enqueue(&node, 24).await;
-    node.request_stop();
-    for task in tasks {
-        let result = tokio::time::timeout(Duration::from_millis(200), task)
+    for cut in ["vote", "append", "commit"] {
+        for fault in [IoFault::Write, IoFault::Short(19), IoFault::Sync] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal =
+                Arc::new(RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap());
+            let db = Arc::new(
+                RedbMvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default())
+                    .unwrap(),
+            );
+            let node = RaftNode::start(
+                RaftConfig {
+                    join_as_learner: true,
+                    cluster_id: 42,
+                    ..RaftConfig::default()
+                },
+                wal.clone(),
+                db.clone(),
+                Arc::default(),
+                &test_tls_material(),
+                bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
+            )
             .await
-            .unwrap()
             .unwrap();
-        assert!(result.is_err());
+            let req = |length: usize, commit: bool| AppendEntriesRequest {
+                vote: Vote::new_committed(2, 5),
+                prev_log_id: commit.then(|| id(2, 0)),
+                entries: vec![Entry::new_blank(id(2, 0)); length],
+                leader_commit: commit.then(|| id(2, 0)),
+            };
+            if cut != "vote" {
+                node.consensus
+                    .append_entries(req(usize::from(cut == "commit"), false))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let prior = wal.hard_state();
+            *wal.next_io.lock() = Some(fault);
+            match cut {
+                "vote" => assert!(
+                    node.consensus
+                        .vote(VoteRequest::new(Vote::new(2, 5), None))
+                        .await
+                        .is_err()
+                ),
+                "append" => assert!(node.consensus.append_entries(req(1, false)).await.is_err()),
+                "commit" => {
+                    let _ = node.consensus.append_entries(req(0, true)).await;
+                }
+                _ => unreachable!(),
+            }
+            tokio::time::timeout(Duration::from_secs(2), node.stopping())
+                .await
+                .unwrap();
+            assert_eq!(wal.hard_state(), prior);
+            assert_eq!(db.applied_position(), (0, 0));
+            assert!(node.shutdown().await.is_err());
+        }
     }
-    drop(lock);
-    assert_eq!(node.wal.hard_state().commit_index, 0);
-    node.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn proposal_persistence_precedes_a_concurrent_higher_term() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn proposal_acknowledgement_requires_a_durable_log_and_application() {
     let dir = tempfile::tempdir().unwrap();
-    let node = single_node(&dir);
+    let node = single_node(&dir).await;
     let barrier = Arc::new(std::sync::Barrier::new(2));
     *node.wal.next_io.lock() = Some(IoFault::Pause(barrier.clone()));
-    let other = node.clone();
-    let change = std::thread::spawn(move || {
-        barrier.wait();
-        let before = other
-            .core
-            .try_lock()
-            .map(|core| (core.commit_index, core.match_index.get(&1).copied()));
-        let leader = other.clone();
-        let vote = std::thread::spawn(move || leader.step_down_if_higher_term(7));
-        barrier.wait();
-        vote.join().unwrap();
-        before
+    let worker = node.clone();
+    let request = tokio::spawn(async move {
+        worker
+            .propose_command(RaftCommand::Put(PutRequest::new(b"a".to_vec(), vec![1])))
+            .await
     });
-    let result = node
-        .propose_command(RaftCommand::Put(PutRequest::new(vec![5], vec![6])))
-        .await;
-    assert_eq!(change.join().unwrap(), Some((0, Some(0))));
-    assert!(matches!(
-        result,
-        Ok(AppliedOutcome::Put(_)) | Err(ChoWireError::Unavailable(_))
-    ));
-    assert_eq!(
+    let before = node.wal.hard_state();
+    barrier.wait();
+    let observed = (
+        request.is_finished(),
         node.wal.hard_state(),
-        WalHardState {
-            term: 7,
-            voted_for: None,
-            commit_index: 1
-        }
+        node.mvcc().current_revision(),
     );
-    node.shutdown().await.unwrap();
-    drop(node);
-    let node = single_node(&dir);
-    assert_eq!(node.mvcc.current_revision(), 2);
+    barrier.wait();
+    assert_eq!(observed, (false, before, 1));
+    assert!(matches!(request.await.unwrap(), Ok(AppliedOutcome::Put(_))));
+    assert_eq!(node.mvcc().applied_position().0, before.commit_index() + 1);
     node.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn proposal_queue_caps_count_and_admitted_bytes() {
-    let dir = tempfile::tempdir().unwrap();
-    let node = single_node(&dir);
-    let lock = node.proposal_flush_lock.lock().await;
-    let tasks = enqueue(&node, MAX_GROUP_COMMIT_BATCH).await;
-    assert!(matches!(
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            node.propose_command(RaftCommand::Noop)
-        )
-        .await,
-        Ok(Err(ChoWireError::Unavailable(_)))
-    ));
-    node.request_stop();
-    drop(lock);
-    for task in tasks {
-        assert!(task.await.unwrap().is_err());
+async fn persistence_failure_aborts_waiters_and_prevents_later_writes() {
+    for fault in [IoFault::Write, IoFault::Short(19), IoFault::Sync] {
+        let dir = tempfile::tempdir().unwrap();
+        let node = single_node(&dir).await;
+        *node.wal.next_io.lock() = Some(fault);
+        let mut waiters = tokio::task::JoinSet::new();
+        for n in 0..32 {
+            let worker = node.clone();
+            waiters.spawn(async move {
+                worker
+                    .propose_command(RaftCommand::Put(PutRequest::new(vec![n], vec![1])))
+                    .await
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(result) = waiters.join_next().await {
+                assert!(result.unwrap().is_err());
+            }
+            node.stopping().await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(node.mvcc().current_revision(), 1);
+        assert!(node.propose_command(RaftCommand::Noop).await.is_err());
+        assert!(node.shutdown().await.is_err());
     }
-    node.shutdown().await.unwrap();
-    let other = tempfile::tempdir().unwrap();
-    let node = single_node(&other);
-    let request = RaftCommand::Put(PutRequest::new(
-        vec![3],
-        vec![4; crate::proto::fast_rpc::DEFAULT_MAX_FAST_FRAME_BYTES],
-    ));
-    assert!(matches!(
-        node.propose_command(request).await,
-        Err(ChoWireError::InvalidArgument(_))
-    ));
-    node.shutdown().await.unwrap();
 }

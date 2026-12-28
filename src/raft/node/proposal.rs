@@ -1,244 +1,151 @@
-use super::{
-    AppliedOutcome, Arc, ChoWireError, MAX_GROUP_COMMIT_BATCH, QueuedProposal, RaftCommand,
-    RaftNode, RaftRole, WalLogEntry, oneshot, watch,
-};
-use crate::proto::TxnRequest;
+use super::{AppliedOutcome, Arc, ChoWireError, RaftCommand, RaftNode, mpsc, unavailable};
 use crate::proto::fast_rpc::DEFAULT_MAX_FAST_FRAME_BYTES;
+use crate::storage::wal::Term;
+use futures_util::StreamExt;
+use openraft::raft::WriteOption;
+use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
+
+pub(super) const QUEUE_BYTES: usize = DEFAULT_MAX_FAST_FRAME_BYTES - 64 * 1024;
+type Outcome = Result<AppliedOutcome, ChoWireError>;
+
+pub(super) struct Proposal {
+    term: u64,
+    command: RaftCommand,
+    reply: oneshot::Sender<Outcome>,
+    budget: OwnedSemaphorePermit,
+}
 
 impl RaftNode {
-    /// Appends `cmd` to the Leader's WAL using true concurrent group-commit coalescing (up to
-    /// `512` concurrent proposals per `fdatasync`), replicates to a voter quorum (or commits
-    /// immediately in 1-node mode), and awaits state-machine application.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChoWireError`] if this node is not Leader, steps down mid-commit, or apply fails.
-    pub async fn propose_command(&self, cmd: RaftCommand) -> Result<AppliedOutcome, ChoWireError> {
+    #[doc = "Submits one indivisible operation to the current term and waits for its own result."]
+    #[doc = ""]
+    #[doc = "# Errors"]
+    #[doc = "Reports validation, admission, leadership and persistence failures."]
+    pub async fn propose_command(
+        &self,
+        command: RaftCommand,
+    ) -> Result<AppliedOutcome, ChoWireError> {
         self.ensure_running()?;
-        let term = {
-            let core = self.core.lock();
-            if core.role != RaftRole::Leader {
-                return Err(Self::not_leader_error_locked(&core));
-            }
-            core.current_term
-        };
-        match cmd {
-            RaftCommand::LeaseRevoke { id } => return self.propose_lease_end(id, term, None).await,
-            RaftCommand::ExpireLease { id } => {
-                let grant = self
-                    .core
-                    .lock()
-                    .leases
-                    .get(&id)
-                    .map(|entry| entry.grant_index)
-                    .ok_or(ChoWireError::LeaseNotFound { lease_id: id })?;
-                return self.propose_lease_end(id, term, Some(grant)).await;
-            }
-            RaftCommand::LeaseGrant { ttl, .. } if ttl > 9_000_000_000 => {
+        let term = self
+            .consensus
+            .as_leader()
+            .map_err(|_| self.not_leader_error())?
+            .to_committed_leader_id()
+            .term;
+        match &command {
+            RaftCommand::Put(req) => req.validate(),
+            RaftCommand::DeleteRange(req) => req.validate(),
+            RaftCommand::Txn(req) => req.validate(),
+            RaftCommand::LeaseGrant { ttl, .. } if *ttl > 9_000_000_000 => {
                 return Err(ChoWireError::InvalidArgument(
                     "lease TTL exceeds maximum".to_owned(),
                 ));
             }
-            _ => {}
-        }
-        match &cmd {
-            RaftCommand::Put(req) => req.validate(),
-            RaftCommand::DeleteRange(req) => req.validate(),
-            RaftCommand::Txn(req) => req.validate(),
             _ => Ok(()),
         }
-        .map_err(|err| err.to_wire_error())?;
-        if let RaftCommand::Txn(req) = &cmd
-            && req.requires_resolution()
-        {
-            return self.propose_resolved_txn(req, term).await;
+        .map_err(|e| e.to_wire_error())?;
+        let removal = matches!(
+            command,
+            RaftCommand::ExpireLease { .. } | RaftCommand::LeaseRevoke { .. }
+        );
+        if removal {
+            self.confirm_read_index().await?;
         }
-        let payload =
-            postcard::to_stdvec(&cmd).map_err(|err| ChoWireError::Internal(err.to_string()))?;
-        if payload.len() > DEFAULT_MAX_FAST_FRAME_BYTES {
+        let bytes = postcard::experimental::serialized_size(&command)
+            .map_err(|e| ChoWireError::Internal(e.to_string()))?
+            + 64;
+        if bytes > QUEUE_BYTES {
             return Err(ChoWireError::InvalidArgument(
-                "Raft proposal exceeds the frame limit".to_owned(),
+                "proposal exceeds the WAL budget".to_owned(),
             ));
         }
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut queue = self.proposal_queue.lock();
-            self.ensure_running()?;
-            let bytes = queue.bytes.saturating_add(payload.len());
-            if queue.items.len() >= MAX_GROUP_COMMIT_BATCH || bytes > DEFAULT_MAX_FAST_FRAME_BYTES {
-                return Err(ChoWireError::Unavailable("proposal queue full".to_owned()));
+        let budget = self
+            .queued_bytes
+            .clone()
+            .try_acquire_many_owned(u32::try_from(bytes).map_err(unavailable)?)
+            .map_err(unavailable)?;
+        let slot = self.proposals.try_reserve().map_err(unavailable)?;
+        if let RaftCommand::LeaseRevoke { id } | RaftCommand::ExpireLease { id, .. } = command {
+            let mut book = self.machine.leases.lock();
+            if !self.is_leader() || self.current_term() != term {
+                return Err(self.not_leader_error());
             }
-            queue.bytes = bytes;
-            queue.items.push(QueuedProposal { term, payload, tx });
-        }
-        self.proposal_notify.notify_one();
-        self.await_outcome(rx).await
-    }
-
-    pub(super) async fn run_proposal_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                () = self.proposal_notify.notified() => {}
-            }
-            let guard = self.proposal_flush_lock.lock().await;
-            let depth = self.proposal_queue.lock().items.len();
-            if depth == 0 {
-                continue;
-            }
-            if depth == 1 && self.congestion.active_writes() > 1 {
-                let delay = self.congestion.group_commit_delay();
-                if delay.is_zero() {
-                    tokio::task::yield_now().await;
-                } else {
-                    let _ = tokio::time::timeout(delay, self.proposal_notify.notified()).await;
-                }
-            }
-            let node = Arc::clone(&self);
-            let result = tokio::task::spawn_blocking(move || {
-                let batch = std::mem::take(&mut *node.proposal_queue.lock());
-                node.flush_proposals(batch.items, None);
-            })
-            .await;
-            drop(guard);
-            if let Err(error) = result {
-                self.halt(&mut self.core.lock(), error);
-                break;
-            }
-        }
-    }
-
-    pub(super) async fn propose_lease_end(
-        &self,
-        id: i64,
-        term: u64,
-        expiry: Option<u64>,
-    ) -> Result<AppliedOutcome, ChoWireError> {
-        let cmd = if expiry.is_some() {
-            RaftCommand::ExpireLease { id }
-        } else {
-            RaftCommand::LeaseRevoke { id }
-        };
-        let payload =
-            postcard::to_stdvec(&cmd).map_err(|err| ChoWireError::Internal(err.to_string()))?;
-        let guard = self.proposal_flush_lock.lock().await;
-        let (tip, _) = self.wal.last_index_and_term();
-        self.wait_applied(tip).await?;
-        {
-            let mut core = self.core.lock();
-            if core.role != RaftRole::Leader
-                || core.current_term != term
-                || core.applied_index != tip
-            {
-                return Err(Self::not_leader_error_locked(&core));
-            }
-            let timer = core
-                .leases
+            book.take_over(term);
+            let timer = book
+                .timers
                 .get_mut(&id)
                 .ok_or(ChoWireError::LeaseNotFound { lease_id: id })?;
             if timer.closing
-                || expiry.is_some_and(|grant| {
-                    grant != timer.grant_index || timer.expires_at > std::time::Instant::now()
-                })
+                || matches!(command,RaftCommand::ExpireLease{grant_index,..} if timer.grant_index!=grant_index || timer.expires_at>Instant::now())
             {
-                return Err(ChoWireError::Unavailable(
-                    "lease removal superseded".to_owned(),
-                ));
+                return Err(unavailable("superseded lease removal"));
             }
             timer.closing = true;
         }
-        let (tx, rx) = oneshot::channel();
-        self.flush_proposals(vec![QueuedProposal { term, payload, tx }], Some(tip));
-        drop(guard);
-        self.await_outcome(rx).await
-    }
-
-    async fn propose_resolved_txn(
-        &self,
-        req: &TxnRequest,
-        term: u64,
-    ) -> Result<AppliedOutcome, ChoWireError> {
-        let guard = self.proposal_flush_lock.lock().await;
-        let (tip, _) = self.wal.last_index_and_term();
-        self.wait_applied(tip).await?;
-        let (command, expected) = match self.mvcc.resolve_txn(term, self.cfg.node_id, req) {
-            Ok((resp, writes)) => (RaftCommand::Txn(writes), Ok(resp)),
-            Err(error) => {
-                let err = error.to_wire_error();
-                if matches!(err, ChoWireError::Internal(_)) {
-                    return Err(err);
-                }
-                (RaftCommand::Noop, Err(err))
-            }
-        };
-        let payload =
-            postcard::to_stdvec(&command).map_err(|err| ChoWireError::Internal(err.to_string()))?;
-        let (tx, rx) = oneshot::channel();
-        self.flush_proposals(vec![QueuedProposal { term, payload, tx }], Some(tip));
-        drop(guard);
-        let outcome = self.await_outcome(rx).await?;
-        match (outcome, expected) {
-            (AppliedOutcome::Noop, Err(err)) => Err(err),
-            (AppliedOutcome::Txn(actual), Ok(resp)) if actual.header == resp.header => {
-                Ok(AppliedOutcome::Txn(resp))
-            }
-            _ => Err(ChoWireError::Internal(
-                "transaction applied at unexpected revision".to_owned(),
-            )),
+        let (reply, rx) = oneshot::channel();
+        slot.send(Proposal {
+            term,
+            command,
+            reply,
+            budget,
+        });
+        tokio::select! {
+            ()=self.stopping()=>Err(unavailable("node stopping")),
+            received=tokio::time::timeout(self.commit_timeout(),rx)=>received.map_err(unavailable)?.map_err(unavailable)?,
         }
     }
 
-    fn flush_proposals(&self, batch: Vec<QueuedProposal>, base: Option<u64>) {
-        let mut core = self.writer();
-        let (tip, _) = self.wal.last_index_and_term();
-        let single = core.voters.len() == 1 && core.voters.contains_key(&self.cfg.node_id);
-        let term = core.current_term;
-        let mut entries = Vec::with_capacity(batch.len());
-        let mut last = tip;
-        for proposal in batch {
-            if proposal.tx.is_closed() && base.is_none() {
+    pub(super) async fn run_proposals(self: Arc<Self>, mut queue: mpsc::Receiver<Proposal>) {
+        let mut batch = Vec::with_capacity(512);
+        let mut streams = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                ()=self.stopping()=>return,
+                finished=streams.join_next(),if !streams.is_empty()=>{
+                    if let Some(Err(error))=finished{self.halt(error);return;}
+                    continue;
+                }
+                n=queue.recv_many(&mut batch,512)=>if n==0{return;}
+            }
+            let term = self.current_term();
+            let mut commands = Vec::with_capacity(batch.len());
+            let mut receivers = Vec::with_capacity(batch.len());
+            for p in batch.drain(..) {
+                if p.term != term {
+                    let _ = p.reply.send(Err(self.not_leader_error()));
+                    continue;
+                }
+                if p.reply.is_closed()
+                    && !matches!(
+                        p.command,
+                        RaftCommand::ExpireLease { .. } | RaftCommand::LeaseRevoke { .. }
+                    )
+                {
+                    continue;
+                }
+                commands.push(p.command);
+                receivers.push((p.reply, p.budget));
+            }
+            if commands.is_empty() {
                 continue;
             }
-            if *self.shutdown_tx.borrow()
-                || core.role != RaftRole::Leader
-                || proposal.term != term
-                || base.is_some_and(|idx| idx != tip || idx != core.applied_index)
-            {
-                let _ = proposal.tx.send(Err(ChoWireError::Unavailable(
-                    "proposal lost its leader or applied prefix".to_owned(),
-                )));
-                continue;
-            }
-            last += 1;
-            core.waiters.insert(last, proposal.tx);
-            entries.push(WalLogEntry {
-                index: last,
-                term,
-                payload: proposal.payload,
+            let options = WriteOption::expect_leader(Term::new(term));
+            let stream = self.consensus.client_write_many(commands, options).await;
+            let Ok(mut results) = stream else {
+                self.halt("Raft proposal stream stopped");
+                return;
+            };
+            streams.spawn(async move {
+                for (sender, _budget) in receivers {
+                    let result = match results.next().await {
+                        Some(Ok(Ok(item))) => item.response,
+                        Some(Ok(Err(err))) => Err(unavailable(err)),
+                        Some(Err(err)) => Err(unavailable(err)),
+                        None => Err(unavailable("Raft proposal outcome unknown")),
+                    };
+                    let _ = sender.send(result);
+                }
             });
         }
-        if entries.is_empty() {
-            return;
-        }
-        let mut next = core.hard_state();
-        if single {
-            next.commit_index = last;
-        }
-        if self.persist(&mut core, &entries, next) {
-            core.match_index.insert(self.cfg.node_id, last);
-            if !single {
-                self.replicate_notify.notify_one();
-            }
-        }
-    }
-
-    async fn await_outcome(
-        &self,
-        rx: oneshot::Receiver<Result<AppliedOutcome, ChoWireError>>,
-    ) -> Result<AppliedOutcome, ChoWireError> {
-        tokio::time::timeout(self.commit_timeout(), rx)
-            .await
-            .map_err(|_| ChoWireError::Unavailable("Raft commit timeout".to_owned()))?
-            .map_err(|_| ChoWireError::Unavailable("Raft proposal canceled".to_owned()))?
     }
 }

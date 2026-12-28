@@ -21,6 +21,7 @@ pub mod proto;
 pub mod storage;
 
 #[cfg(feature = "raft")]
+#[doc = "Single-group consensus and replicated state."]
 pub mod raft;
 
 #[cfg(feature = "client")]

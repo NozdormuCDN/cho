@@ -108,7 +108,7 @@ impl ChoNodeHandle {
             peer_max_window_bytes: config.peer_max_window_bytes,
         };
 
-        let raft = RaftNode::start(raft_cfg, wal, mvcc, congestion, &raft_tls, peer_udp)?;
+        let raft = RaftNode::start(raft_cfg, wal, mvcc, congestion, &raft_tls, peer_udp).await?;
 
         let shutdown_rx = raft.shutdown_tx.subscribe();
         let mut server_tasks = Vec::with_capacity(2);

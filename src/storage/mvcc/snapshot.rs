@@ -1,6 +1,6 @@
 use super::{
-    CacheChange, ClusterMember, CommittedWatchBatch, KEY_REVS_TABLE, KeyValue, LEASES_TABLE,
-    META_MEMBERS_KEY, META_TABLE, MvccSnapshotData, PersistedMeta, REV_INDEX_TABLE, RedbMvccEngine,
+    CacheChange, CommittedWatchBatch, KEY_REVS_TABLE, KeyValue, LEASES_TABLE, META_MEMBERS_KEY,
+    META_TABLE, Membership, MvccSnapshotData, PersistedMeta, REV_INDEX_TABLE, RedbMvccEngine,
     SnapshotKeyVersion, StorageError, StoredPrevRecord, StoredRevEvent, StoredVersionRecord,
     WatchEvent, WatchEventKind, decode_composite_key, encode_composite_key,
 };
@@ -151,21 +151,38 @@ impl RedbMvccEngine {
     ///
     /// Returns [`StorageError`] on `redb` read or decryption error.
     pub fn export_snapshot(&self) -> Result<MvccSnapshotData, StorageError> {
+        let (txn, _, _) = self.pin()?;
+        self.export_pinned(&txn)
+    }
+
+    pub(crate) fn pin(&self) -> Result<(ReadTransaction, PersistedMeta, Membership), StorageError> {
         let rtxn = self
             .db
             .begin_read()
             .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let meta_tbl = rtxn
+        let (meta, membership) = Self::snapshot_meta(&rtxn)?;
+        Ok((rtxn, meta, membership))
+    }
+
+    fn snapshot_meta(txn: &ReadTransaction) -> Result<(PersistedMeta, Membership), StorageError> {
+        let table = txn
             .open_table(META_TABLE)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let meta = PersistedMeta::read(&meta_tbl)?;
-        let members: Vec<ClusterMember> = meta_tbl
+        let meta = PersistedMeta::read(&table)?;
+        let members = table
             .get(META_MEMBERS_KEY)
             .map_err(|e| StorageError::Redb(e.to_string()))?
             .map(|g| postcard::from_bytes(g.value()))
             .transpose()?
             .unwrap_or_default();
+        Ok((meta, members))
+    }
 
+    pub(crate) fn export_pinned(
+        &self,
+        rtxn: &ReadTransaction,
+    ) -> Result<MvccSnapshotData, StorageError> {
+        let (meta, members) = Self::snapshot_meta(rtxn)?;
         let lease_tbl = rtxn
             .open_table(LEASES_TABLE)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
@@ -214,7 +231,7 @@ impl RedbMvccEngine {
             }
         }
         let mut key_versions = Vec::new();
-        self.read_history(&rtxn, floor, meta.current_revision, |batch| {
+        self.read_history(rtxn, floor, meta.current_revision, |batch| {
             for event in batch.events {
                 if let Some(prev) = event.prev_kv
                     && prev.mod_revision < floor

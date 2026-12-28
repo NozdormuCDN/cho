@@ -45,13 +45,29 @@ const REV_INDEX_TABLE: TableDefinition<'static, u64, &[u8]> = TableDefinition::n
 const LEASES_TABLE: TableDefinition<'static, i64, &[u8]> = TableDefinition::new("cho_leases");
 
 const META_STATE_KEY: &str = "state";
+pub(crate) type Membership =
+    openraft::StoredMembership<super::wal::Term, openraft::Membership<u64, ClusterMember>>;
+
+#[cfg(feature = "raft")]
+pub(crate) fn descriptors(membership: &Membership) -> Vec<ClusterMember> {
+    let voters = membership.voter_ids().collect::<BTreeSet<_>>();
+    membership
+        .nodes()
+        .map(|(&id, member)| ClusterMember {
+            id,
+            is_learner: !voters.contains(&id),
+            ..member.clone()
+        })
+        .collect()
+}
+
 const META_MEMBERS_KEY: &str = "members";
 const META_FORMAT_KEY: &str = "format";
 
 #[doc = "Writer epoch for the combined WAL, Raft commands, MVCC tables and envelopes."]
-pub const STORAGE_FORMAT: u8 = 1;
+pub const STORAGE_FORMAT: u8 = 2;
 
-#[doc = "Persistent epochs this build can read, including unmarked epoch 1 volumes."]
+#[doc = "Persistent epochs this build can read."]
 pub const READABLE_FORMATS: &[u8] = &[STORAGE_FORMAT];
 
 fn read_format(
@@ -361,6 +377,8 @@ pub struct StoredLease {
     pub id: i64,
     /// Original granted TTL in seconds.
     pub granted_ttl: i64,
+    #[doc = "Log position of the active grant for this lease identifier."]
+    pub grant_index: u64,
     /// Keys currently attached to this lease.
     pub attached_keys: BTreeSet<Vec<u8>>,
 }
@@ -389,7 +407,7 @@ pub struct MvccSnapshotData {
     /// Compacted MVCC revision floor.
     pub compacted_revision: u64,
     /// Cluster membership table at `last_included_index`.
-    pub members: Vec<ClusterMember>,
+    pub members: Membership,
     /// All active leases.
     pub leases: Vec<StoredLease>,
     /// Decrypted `(composite_key, create_revision, mod_revision, version, lease, is_tombstone, plaintext)` entries.
@@ -516,7 +534,9 @@ impl RedbMvccEngine {
                 let mut meta_tbl = wtxn
                     .open_table(META_TABLE)
                     .map_err(|e| StorageError::Redb(e.to_string()))?;
-                read_format(&meta_tbl)?;
+                if existing_db {
+                    read_format(&meta_tbl)?;
+                }
                 let _ = wtxn
                     .open_table(KEY_REVS_TABLE)
                     .map_err(|e| StorageError::Redb(e.to_string()))?;
@@ -690,7 +710,7 @@ impl RedbMvccEngine {
         &self,
         log_index: u64,
         log_term: u64,
-        members: Option<&[ClusterMember]>,
+        members: Option<&Membership>,
     ) -> Result<(), StorageError> {
         let mut committed = self.write_gate.lock();
         let mut meta = *committed;
@@ -718,7 +738,7 @@ impl RedbMvccEngine {
     /// # Errors
     ///
     /// Returns [`StorageError`] on `redb` read or decode failure.
-    pub fn load_persisted_members(&self) -> Result<Option<Vec<ClusterMember>>, StorageError> {
+    pub fn load_persisted_members(&self) -> Result<Option<Membership>, StorageError> {
         let rtxn = self
             .db
             .begin_read()
@@ -1331,6 +1351,7 @@ impl RedbMvccEngine {
             let rec = StoredLease {
                 id: lease_id,
                 granted_ttl: ttl_secs.max(1),
+                grant_index: log_index,
                 attached_keys: BTreeSet::new(),
             };
             let enc = postcard::to_stdvec(&rec)?;

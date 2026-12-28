@@ -31,7 +31,7 @@ pub(crate) fn read(
             .ok_or_else(|| StorageError::Integrity(format!("missing Cho {field}")))
     };
     let meta: PersistedMeta = postcard::from_bytes(required(META_STATE_KEY)?.value())?;
-    let members = postcard::from_bytes(required(META_MEMBERS_KEY)?.value())?;
+    let members = super::descriptors(&postcard::from_bytes(required(META_MEMBERS_KEY)?.value())?);
     let keys = txn.open_table(KEY_REVS_TABLE).map_err(redb_error)?;
     let kv = cipher
         .lookup_key_at_rev(&keys, key, meta.current_revision, false)?

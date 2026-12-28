@@ -8,11 +8,11 @@ Capture the output of `cho storage manifest` at packaging time for each verified
 
 Keep the [host reader gate][host] in force. A missing contract, an unknown format or a failed read requires manual qualification. For a migration, rehearse both readers and preservation of writes through fallback before scheduling activation.
 
-## API and state transfer
+## OpenRaft trial boundary
 
-Qualify every possible leader before admitting transactions that rely on strict revision checks or nested comparisons. During a mixed-build rollout an older leader can still accept operations the new leader would reject. Drain those clients again before fallback. Review existing application records with their owners if earlier clients attempted invalid transactions. Recovery preserves the committed decisions and their Watch history. See [proposal ordering][proposals] and [transaction execution][transactions].
+Use a separate data directory and peer roster for this experimental writer. The [single-group log][failure] persists the complete vote, committed log identity and purge boundary. The [peer protocol][peer] and [reader epoch][format] require a homogeneous cluster. Start the lowest initial voter to initialize a fresh group. Join subsequent members as learners before promotion.
 
-Upgrade senders and receivers before relying on extended [native query or Watch options][native]. Check that replicas can catch up from retained logs during a rolling upgrade. Use an upgraded source for [snapshot transfer][snapshots] when event order or previous values matter. Older snapshots can lack the original order within a revision or a predecessor at the compaction floor. Preserve the source volume until the receiving member has replayed the retained Watch range successfully.
+Stop the trial on any failed manifest or checkpoint check. Keep the last qualified cluster as the sole writer until a conversion and its inverse preserve the applied log identity, membership, namespace keys, leases and [retained Watch history][snapshots]. A pre-trial volume cannot recover writes already acknowledged on an incompatible trial volume.
 
 Require a current quorum for [KeepAlive][leases]. Retry an unavailable renewal through the current leader and check the lease and attached keys after a takeover.
 
@@ -32,9 +32,6 @@ Use `cho ctl ready` for a bounded local status and MVCC read over the configured
 Treat a [persistence or apply failure][failure] as a failed handoff. Preserve the volume and daemon error, verify the storage device and let [WAL recovery][wal] inspect the tail. If recovery rejects an earlier segment, keep that replica offline and restore it from a verified peer. Never trim a segment by hand. Resolve requests interrupted before a reply against the committed state or a request identifier stored in the same transaction before retrying.
 
 [config]: ../src/server/config.rs
-[proposals]: ../src/raft/node/proposal.rs
-[transactions]: ../src/storage/mvcc/transaction.rs
-[native]: ../src/proto/native.rs
 [snapshots]: ../src/storage/mvcc/snapshot.rs
 [leases]: ../src/raft/node/lease.rs
 [format]: ../src/storage/mvcc.rs
@@ -42,5 +39,6 @@ Treat a [persistence or apply failure][failure] as a failed handoff. Preserve th
 [host]: https://github.com/NozdormuCDN/hearthstone/blob/0ac12aa2be3bd11c724d42e67edd619fe21291c3/src/daemon/release.rs
 [probe]: ../src/server/checkpoint.rs
 [notify]: ../src/bin/cho/notify.rs
-[failure]: ../src/raft/node/persistence.rs
+[failure]: ../src/raft/log.rs
+[peer]: ../src/raft/tls.rs
 [wal]: ../src/storage/wal.rs

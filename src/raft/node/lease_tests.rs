@@ -1,6 +1,7 @@
 use super::*;
 use crate::proto::PutRequest;
 use crate::raft::tests::single_node;
+use std::time::Instant;
 
 async fn grant(node: &RaftNode, ttl: i64) {
     node.propose_command(RaftCommand::LeaseGrant { id: 71, ttl })
@@ -19,24 +20,34 @@ async fn renew(node: &Arc<RaftNode>) -> ChoFastResponse {
 #[tokio::test]
 async fn lease_pending_expiry_cannot_be_renewed() {
     let dir = tempfile::tempdir().unwrap();
-    let node = single_node(&dir);
+    let node = single_node(&dir).await;
     grant(&node, 30).await;
-    node.core.lock().leases.get_mut(&71).unwrap().closing = true;
+    assert!(matches!(
+        renew(&node).await,
+        ChoFastResponse::LeaseKeepAlive(_)
+    ));
+    node.machine
+        .leases
+        .lock()
+        .timers
+        .get_mut(&71)
+        .unwrap()
+        .closing = true;
     let response = renew(&node).await;
     assert!(matches!(
         response,
         ChoFastResponse::Error(ChoWireError::Unavailable(_))
     ));
-    assert!(node.core.lock().leases[&71].closing);
+    assert!(node.machine.leases.lock().timers[&71].closing);
     node.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn lease_expiry_cannot_cross_an_id_regrant_or_successful_renewal() {
     let dir = tempfile::tempdir().unwrap();
-    let node = single_node(&dir);
+    let node = single_node(&dir).await;
     grant(&node, 10).await;
-    let grant_index = node.core.lock().leases[&71].grant_index;
+    let grant_index = node.machine.leases.lock().timers[&71].grant_index;
     node.propose_command(RaftCommand::LeaseRevoke { id: 71 })
         .await
         .unwrap();
@@ -55,15 +66,27 @@ async fn lease_expiry_cannot_cross_an_id_regrant_or_successful_renewal() {
         ChoFastResponse::LeaseKeepAlive(resp) if resp.ttl == 60
     ));
     assert!(
-        node.propose_command(RaftCommand::ExpireLease { id: 71 })
-            .await
-            .is_err()
+        node.propose_command(RaftCommand::ExpireLease {
+            id: 71,
+            grant_index
+        })
+        .await
+        .is_err()
     );
-    node.core.lock().leases.get_mut(&71).unwrap().expires_at = Instant::now();
+    node.machine
+        .leases
+        .lock()
+        .timers
+        .get_mut(&71)
+        .unwrap()
+        .expires_at = Instant::now();
     assert!(
-        node.propose_lease_end(71, node.current_term(), Some(grant_index))
-            .await
-            .is_err()
+        node.propose_command(RaftCommand::ExpireLease {
+            id: 71,
+            grant_index
+        })
+        .await
+        .is_err()
     );
     assert!(matches!(
         renew(&node).await,
@@ -71,7 +94,7 @@ async fn lease_expiry_cannot_cross_an_id_regrant_or_successful_renewal() {
     ));
     assert_eq!(node.wal.last_index_and_term(), tip);
     assert_eq!(
-        node.mvcc
+        node.mvcc()
             .get_lease(71)
             .unwrap()
             .unwrap()
@@ -79,21 +102,5 @@ async fn lease_expiry_cannot_cross_an_id_regrant_or_successful_renewal() {
             .len(),
         1
     );
-    node.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn lease_isolated_leader_cannot_renew() {
-    let dir = tempfile::tempdir().unwrap();
-    let node = single_node(&dir);
-    grant(&node, 30).await;
-    node.core.lock().voters.insert(
-        2,
-        ClusterMember {
-            id: 2,
-            ..ClusterMember::default()
-        },
-    );
-    assert!(matches!(renew(&node).await, ChoFastResponse::Error(_)));
     node.shutdown().await.unwrap();
 }

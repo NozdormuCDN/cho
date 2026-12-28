@@ -65,9 +65,9 @@ mod tests {
                         payload: vec![u8::try_from(i).unwrap(); 512],
                     }],
                     Some(WalHardState {
-                        term: 2,
-                        voted_for: Some(1),
-                        commit_index: i,
+                        vote: Some(openraft::Vote::new_committed(2, 1)),
+                        committed: Some(wal::LogId::new_term_index(2, i - 1)),
+                        purged: None,
                     }),
                 )
                 .unwrap();
@@ -126,7 +126,7 @@ mod tests {
         // Reopen WAL: must recover entries 19..=30 cleanly, discard torn entry 31, and allow new writes!
         let wal2 = RegionWal::open(&wal_dir, 8 * 1024, Arc::clone(&cong)).unwrap();
         assert_eq!(wal2.last_index_and_term(), (30, 2));
-        assert_eq!(wal2.hard_state().commit_index, 30);
+        assert_eq!(wal2.hard_state().commit_index(), 30);
         assert!(wal2.read_entry(31).unwrap().is_none());
 
         wal2.append_and_sync(
