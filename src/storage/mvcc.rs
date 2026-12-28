@@ -30,6 +30,10 @@ use crate::storage::cache::{RangeFlightKey, RangeSingleflight, ShardedS3Fifo};
 use crate::storage::congestion::ChoCongestionController;
 use crate::storage::error::StorageError;
 
+mod key;
+
+pub use key::{decode_composite_key, encode_composite_key};
+
 const META_TABLE: TableDefinition<'static, &str, &[u8]> = TableDefinition::new("cho_meta");
 const KEY_REVS_TABLE: TableDefinition<'static, &[u8], &[u8]> = TableDefinition::new("cho_key_revs");
 const REV_INDEX_TABLE: TableDefinition<'static, u64, &[u8]> = TableDefinition::new("cho_rev_index");
@@ -216,71 +220,6 @@ impl ValueCipher {
             ))),
         }
     }
-}
-
-/// Encodes `(key, rev)` into an order-preserving composite B-Tree key:
-/// `escape_null(key) || [0x00, 0x00] || (!rev).to_be_bytes()`.
-///
-/// - Any `0x00` byte inside `key` is escaped as `[0x00, 0x01]`, guaranteeing that `[0x00, 0x00]`
-///   uniquely terminates `key` while preserving strict bytewise lexicographical ordering for
-///   arbitrary binary keys.
-/// - Within the same `key`, `(!rev).to_be_bytes()` orders revisions newest-first (`u64::MAX` -> `0`).
-#[must_use]
-pub fn encode_composite_key(key: &[u8], rev: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(key.len() + 10);
-    for &b in key {
-        if b == 0 {
-            out.push(0x00);
-            out.push(0x01);
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(0x00);
-    out.push(0x00);
-    out.extend_from_slice(&(!rev).to_be_bytes());
-    out
-}
-
-/// Decodes a composite key produced by [`encode_composite_key`] back into `(user_key, rev)`.
-///
-/// # Errors
-///
-/// Returns [`StorageError::Integrity`] if `encoded` is malformed.
-pub fn decode_composite_key(encoded: &[u8]) -> Result<(Vec<u8>, u64), StorageError> {
-    if encoded.len() < 10 {
-        return Err(StorageError::Integrity(
-            "composite key shorter than 10 bytes".to_owned(),
-        ));
-    }
-    let rev_off = encoded.len() - 8;
-    if encoded[rev_off - 2..rev_off] != [0x00, 0x00] {
-        return Err(StorageError::Integrity(
-            "composite key missing 0x0000 terminator".to_owned(),
-        ));
-    }
-    let mut inv_bytes = [0u8; 8];
-    inv_bytes.copy_from_slice(&encoded[rev_off..]);
-    let rev = !u64::from_be_bytes(inv_bytes);
-
-    let key_part = &encoded[..rev_off - 2];
-    let mut key = Vec::with_capacity(key_part.len());
-    let mut i = 0;
-    while i < key_part.len() {
-        if key_part[i] == 0x00 {
-            if i + 1 >= key_part.len() || key_part[i + 1] != 0x01 {
-                return Err(StorageError::Integrity(
-                    "invalid null-escape sequence in composite key".to_owned(),
-                ));
-            }
-            key.push(0x00);
-            i += 2;
-        } else {
-            key.push(key_part[i]);
-            i += 1;
-        }
-    }
-    Ok((key, rev))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -36,6 +36,8 @@
 
 ## Feature Flags
 
+The [storage feature](Cargo.toml) uses [Dredge for MVCC key encoding and decoding](src/storage/mvcc/key.rs) and [Windlord for write admission and compaction pacing](src/storage/congestion.rs). The [Raft peer transport](src/raft/transport.rs) enables Windlord’s Quinn adapter.
+
 | Feature | 默认 | 说明 |
 | :--- | :---: | :--- |
 | `proto` | - | MVCC/RPC 类型、零 `protoc` `etcd v3` Protobuf 编解码、gRPC 与 `postcard` 帧 |

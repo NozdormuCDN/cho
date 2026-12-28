@@ -19,6 +19,7 @@ ignore = []
 [licenses]
 clarify = [
     { name = "cho", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "LICENSE", hash = 0xce66e074 }] },
+    { name = "dredge-ng", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "LICENSE", hash = 0xce66e074 }] },
     { name = "windlord", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "LICENSE", hash = 0xce66e074 }] },
 ]
 allow = [
