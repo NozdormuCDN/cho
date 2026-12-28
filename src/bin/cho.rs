@@ -11,6 +11,9 @@ use cho::proto::{DeleteRangeRequest, PutRequest, RangeRequest, WatchEventKind, p
 use cho::{ChoDaemonToml, ChoError, ChoNodeHandle};
 use clap::{Args, Parser, Subcommand};
 
+#[path = "cho/storage.rs"]
+mod storage;
+
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -36,6 +39,11 @@ enum TopCommand {
     },
     /// Administrative & KV control client (`status`, `get`, `put`, `del`, `watch`, `member-*`, `snapshot`).
     Ctl(CtlArgs),
+    #[command(
+        subcommand,
+        about = "Check offline release and persistent state compatibility"
+    )]
+    Storage(storage::Action),
 }
 
 #[derive(Debug, Args)]
@@ -151,6 +159,7 @@ async fn main() -> ExitCode {
     let res = match cli.command {
         TopCommand::Daemon { config } => run_daemon(&config).await,
         TopCommand::Ctl(args) => run_ctl(args).await,
+        TopCommand::Storage(action) => action.run(),
     };
 
     match res {
@@ -238,10 +247,7 @@ async fn run_ctl(args: CtlArgs) -> Result<(), ChoError> {
 
     match args.action {
         CtlAction::Status => {
-            let st = client.status().await?;
-            let json = serde_json::to_string_pretty(&st)
-                .map_err(|e| ChoError::Config(format!("JSON serialize: {e}")))?;
-            writeln!(out, "{json}")?;
+            storage::print_json(&client.status().await?)?;
         }
         CtlAction::Get {
             key,

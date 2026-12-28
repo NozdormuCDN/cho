@@ -18,6 +18,9 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECD
 use tempfile::tempdir;
 use zeroize::Zeroizing;
 
+#[path = "e2e_client_uds_and_failover/lifecycle.rs"]
+mod lifecycle;
+
 fn make_tls_bundle() -> (ChoTlsConfig, Vec<u8>, Vec<u8>, Vec<u8>) {
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ca_params = CertificateParams::new(vec!["cho-ca".to_owned()]).unwrap();

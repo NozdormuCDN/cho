@@ -143,8 +143,14 @@ impl RegionWal {
                     source,
                 })?;
             let file_arc = Arc::new(file);
-            let (valid_end, min_idx, max_idx) =
-                recover_segment(seg_id, &file_arc, &path, &mut entries, &mut hard_state)?;
+            let (valid_end, min_idx, max_idx) = recover_segment(
+                seg_id,
+                &file_arc,
+                &path,
+                &mut entries,
+                &mut hard_state,
+                Recovery::RepairTail,
+            )?;
             segments.insert(
                 seg_id,
                 SegmentMeta {
@@ -710,20 +716,81 @@ fn read_and_verify_entry(loc: &EntryLocation, dir: &Path) -> Result<WalLogEntry,
     Ok(postcard::from_bytes(&raw[WAL_HEADER_LEN..])?)
 }
 
+#[derive(Clone, Copy)]
+enum Recovery {
+    RepairTail,
+    #[cfg(feature = "server")]
+    Verify {
+        index: u64,
+        check_command: fn(&[u8]) -> Result<(), StorageError>,
+    },
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn verify_checkpoint(
+    dir: &Path,
+    index: u64,
+    term: u64,
+    check_command: fn(&[u8]) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let mut segments = list_segment_ids(dir)?;
+    segments.sort_unstable();
+    let mut entries = BTreeMap::new();
+    let mut state = WalHardState::default();
+    for id in segments {
+        let path = segment_path(dir, id);
+        let file = File::open(&path).map_err(|source| StorageError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        recover_segment(
+            id,
+            &Arc::new(file),
+            &path,
+            &mut entries,
+            &mut state,
+            Recovery::Verify {
+                index,
+                check_command,
+            },
+        )?;
+    }
+    if index == 0
+        || state.commit_index != index
+        || state.term < term
+        || entries.get(&index).is_some_and(|entry| entry.term != term)
+    {
+        return Err(StorageError::Integrity(format!(
+            "WAL commit {} does not match MVCC position {index} in term {term}",
+            state.commit_index
+        )));
+    }
+    Ok(())
+}
+
 fn recover_segment(
     seg_id: u64,
     file: &Arc<File>,
     path: &Path,
     entries: &mut BTreeMap<u64, EntryLocation>,
     hard_state: &mut WalHardState,
+    mode: Recovery,
 ) -> Result<(u64, u64, u64), StorageError> {
-    let file_len = file
-        .metadata()
-        .map_err(|source| StorageError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .len();
+    let io_error = |source| StorageError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let torn_tail = |offset| match mode {
+        Recovery::RepairTail => write_all_at(file, &[0u8; WAL_HEADER_LEN], offset)
+            .and_then(|()| file.sync_data())
+            .map_err(io_error),
+        #[cfg(feature = "server")]
+        Recovery::Verify { .. } => Err(StorageError::Integrity(format!(
+            "invalid WAL frame at {}:{offset}",
+            path.display()
+        ))),
+    };
+    let file_len = file.metadata().map_err(io_error)?.len();
 
     let mut offset = 0u64;
     let mut min_idx = 0u64;
@@ -731,16 +798,14 @@ fn recover_segment(
     let mut hdr = [0u8; WAL_HEADER_LEN];
 
     while offset.saturating_add(WAL_HEADER_LEN as u64) <= file_len {
-        if read_exact_at(file, &mut hdr, offset).is_err() {
-            break;
-        }
+        read_exact_at(file, &mut hdr, offset).map_err(io_error)?;
         // Pre-allocated unused tail begins with four zero bytes.
         if hdr[..4] == [0, 0, 0, 0] {
             break;
         }
         if hdr[..4] != WAL_MAGIC {
             // Torn crash-tail header: stop at last clean frame boundary and zero out torn header.
-            zero_crash_tail(file, offset);
+            torn_tail(offset)?;
             break;
         }
         let expected_crc = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
@@ -751,32 +816,36 @@ fn recover_segment(
         ]);
         let total_len = (WAL_HEADER_LEN as u64).saturating_add(u64::from(payload_len));
         if offset.saturating_add(total_len) > file_len {
-            zero_crash_tail(file, offset);
+            torn_tail(offset)?;
             break;
         }
         let mut payload = vec![0u8; payload_len as usize];
-        if payload_len > 0
-            && read_exact_at(file, &mut payload, offset + WAL_HEADER_LEN as u64).is_err()
-        {
-            zero_crash_tail(file, offset);
-            break;
-        }
+        read_exact_at(file, &mut payload, offset + WAL_HEADER_LEN as u64).map_err(io_error)?;
         let mut hasher = Crc32::new();
         hasher.update(&hdr[8..]);
         hasher.update(&payload);
         if hasher.finalize() != expected_crc {
             // Torn/partial crash-tail write: rewind to `offset` and zero the corrupt magic so
             // subsequent writes append cleanly from `offset`.
-            zero_crash_tail(file, offset);
+            torn_tail(offset)?;
             break;
         }
 
         match kind {
             RECORD_LOG_ENTRY => {
-                let Ok(decoded) = postcard::from_bytes::<WalLogEntry>(&payload) else {
-                    zero_crash_tail(file, offset);
-                    break;
-                };
+                let decoded = postcard::from_bytes::<WalLogEntry>(&payload)?;
+                #[cfg(feature = "server")]
+                if let Recovery::Verify {
+                    index,
+                    check_command,
+                } = mode
+                {
+                    check_command(&decoded.payload)?;
+                    if decoded.index != index {
+                        offset += total_len;
+                        continue;
+                    }
+                }
                 if min_idx == 0 || decoded.index < min_idx {
                     min_idx = decoded.index;
                 }
@@ -795,18 +864,15 @@ fn recover_segment(
                 );
             }
             RECORD_HARD_STATE => {
-                let Ok(hs) = postcard::from_bytes::<WalHardState>(&payload) else {
-                    zero_crash_tail(file, offset);
-                    break;
-                };
-                *hard_state = hs;
+                *hard_state = postcard::from_bytes(&payload)?;
             }
             RECORD_TRUNCATE_FROM => {
                 let _ = entries.split_off(&index_or_term);
             }
             _ => {
-                zero_crash_tail(file, offset);
-                break;
+                return Err(StorageError::Integrity(format!(
+                    "unsupported WAL record kind {kind}"
+                )));
             }
         }
 
@@ -814,9 +880,4 @@ fn recover_segment(
     }
 
     Ok((offset, min_idx, max_idx))
-}
-
-fn zero_crash_tail(file: &File, offset: u64) {
-    let _ = write_all_at(file, &[0u8; WAL_HEADER_LEN], offset);
-    let _ = file.sync_data();
 }

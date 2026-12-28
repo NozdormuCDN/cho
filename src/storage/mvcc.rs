@@ -30,6 +30,8 @@ use crate::storage::cache::{RangeFlightKey, RangeSingleflight, ShardedS3Fifo};
 use crate::storage::congestion::ChoCongestionController;
 use crate::storage::error::StorageError;
 
+#[cfg(feature = "server")]
+pub(crate) mod checkpoint;
 mod key;
 
 pub use key::{decode_composite_key, encode_composite_key};
@@ -41,6 +43,27 @@ const LEASES_TABLE: TableDefinition<'static, i64, &[u8]> = TableDefinition::new(
 
 const META_STATE_KEY: &str = "state";
 const META_MEMBERS_KEY: &str = "members";
+const META_FORMAT_KEY: &str = "format";
+
+#[doc = "Writer epoch for the combined WAL, Raft commands, MVCC tables and envelopes."]
+pub const STORAGE_FORMAT: u8 = 1;
+
+#[doc = "Persistent epochs this build can read, including unmarked epoch 1 volumes."]
+pub const READABLE_FORMATS: &[u8] = &[STORAGE_FORMAT];
+
+fn read_format(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<u8, StorageError> {
+    let raw = table
+        .get(META_FORMAT_KEY)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    match raw.as_ref().map_or(&[1][..], redb::AccessGuard::value) {
+        [version] if READABLE_FORMATS.contains(version) => Ok(*version),
+        _ => Err(StorageError::Integrity(
+            "unsupported Cho storage format".to_owned(),
+        )),
+    }
+}
 
 const ENVELOPE_TAG_PLAINTEXT: u8 = 0x00;
 const ENVELOPE_TAG_AES256GCM: u8 = 0x01;
@@ -220,16 +243,55 @@ impl ValueCipher {
             ))),
         }
     }
+
+    fn lookup_key_at_rev<T>(
+        &self,
+        tbl: &T,
+        key: &[u8],
+        target_rev: u64,
+        keys_only: bool,
+    ) -> Result<Option<KeyValue>, StorageError>
+    where
+        T: ReadableTable<&'static [u8], &'static [u8]>,
+    {
+        let start = encode_composite_key(key, target_rev);
+        let end = encode_composite_key(key, 0);
+        let mut iter = tbl
+            .range(start.as_slice()..=end.as_slice())
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let Some(first) = iter.next() else {
+            return Ok(None);
+        };
+        let (ck, cv) = first.map_err(|e| StorageError::Redb(e.to_string()))?;
+        let (_, mod_rev) = decode_composite_key(ck.value())?;
+        let rec: StoredVersionRecord = postcard::from_bytes(cv.value())?;
+        if rec.is_tombstone {
+            return Ok(None);
+        }
+        let value = if keys_only {
+            Vec::new()
+        } else {
+            (*self.open(key, mod_rev, &rec.envelope_value)?).clone()
+        };
+        Ok(Some(KeyValue {
+            key: key.to_vec(),
+            create_revision: rec.create_revision,
+            mod_revision: mod_rev,
+            version: rec.version,
+            value,
+            lease: rec.lease,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistedMeta {
-    cluster_id: u64,
-    current_revision: u64,
+pub(crate) struct PersistedMeta {
+    pub(crate) cluster_id: u64,
+    pub(crate) current_revision: u64,
     compacted_revision: u64,
     pruned_up_to_revision: u64,
-    applied_log_index: u64,
-    applied_log_term: u64,
+    pub(crate) applied_log_index: u64,
+    pub(crate) applied_log_term: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +461,13 @@ impl RedbMvccEngine {
             })?;
         }
         let cipher = ValueCipher::new(cfg.encrypt_mode, cfg.encryption_key.as_ref())?;
+        let existing_db = cfg
+            .db_path
+            .try_exists()
+            .map_err(|source| StorageError::Io {
+                path: cfg.db_path.clone(),
+                source,
+            })?;
         let db = Database::create(&cfg.db_path)
             .map_err(|e| StorageError::Redb(format!("open {}: {e}", cfg.db_path.display())))?;
 
@@ -410,6 +479,7 @@ impl RedbMvccEngine {
                 let mut meta_tbl = wtxn
                     .open_table(META_TABLE)
                     .map_err(|e| StorageError::Redb(e.to_string()))?;
+                read_format(&meta_tbl)?;
                 let _ = wtxn
                     .open_table(KEY_REVS_TABLE)
                     .map_err(|e| StorageError::Redb(e.to_string()))?;
@@ -426,8 +496,21 @@ impl RedbMvccEngine {
                     .map(|g| postcard::from_bytes::<PersistedMeta>(g.value()))
                     .transpose()?;
                 if let Some(m) = existing {
+                    if m.cluster_id != cfg.cluster_id {
+                        return Err(StorageError::Integrity(
+                            "configured cluster differs from stored cluster".to_owned(),
+                        ));
+                    }
                     m
                 } else {
+                    if existing_db {
+                        return Err(StorageError::Integrity(
+                            "missing Cho state metadata".to_owned(),
+                        ));
+                    }
+                    meta_tbl
+                        .insert(META_FORMAT_KEY, [STORAGE_FORMAT].as_slice())
+                        .map_err(|e| StorageError::Redb(e.to_string()))?;
                     let init = PersistedMeta {
                         cluster_id: cfg.cluster_id,
                         current_revision: 1,
@@ -999,7 +1082,9 @@ impl RedbMvccEngine {
             .map_err(|e| StorageError::Redb(e.to_string()))?;
         for cmp in compares {
             if cmp.range_end.is_empty() {
-                let kv = self.lookup_key_at_rev(&tbl, &cmp.key, visible_rev, false)?;
+                let kv = self
+                    .cipher
+                    .lookup_key_at_rev(&tbl, &cmp.key, visible_rev, false)?;
                 if !eval_single_compare(cmp, kv.as_ref()) {
                     return Ok(false);
                 }
@@ -1051,7 +1136,9 @@ impl RedbMvccEngine {
             .open_table(LEASES_TABLE)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
 
-        let prev_kv = self.lookup_key_at_rev(&key_tbl, &req.key, new_rev, false)?;
+        let prev_kv = self
+            .cipher
+            .lookup_key_at_rev(&key_tbl, &req.key, new_rev, false)?;
         if (req.ignore_value || req.ignore_lease) && prev_kv.is_none() {
             return Err(StorageError::InvalidArgument(
                 "etcdserver: key not found for ignore_value/ignore_lease".to_owned(),
@@ -1548,7 +1635,8 @@ impl RedbMvccEngine {
                 .map_err(|e| StorageError::Redb(e.to_string()))?;
             for key in &lease.attached_keys {
                 if let Some(prev) =
-                    self.lookup_key_at_rev(&key_tbl, key, meta.current_revision, false)?
+                    self.cipher
+                        .lookup_key_at_rev(&key_tbl, key, meta.current_revision, false)?
                     && prev.lease == lease_id
                 {
                     let tomb = StoredVersionRecord {
@@ -1808,45 +1896,6 @@ impl RedbMvccEngine {
         Ok(resp)
     }
 
-    fn lookup_key_at_rev<T>(
-        &self,
-        tbl: &T,
-        key: &[u8],
-        target_rev: u64,
-        keys_only: bool,
-    ) -> Result<Option<KeyValue>, StorageError>
-    where
-        T: ReadableTable<&'static [u8], &'static [u8]>,
-    {
-        let start = encode_composite_key(key, target_rev);
-        let end = encode_composite_key(key, 0);
-        let mut iter = tbl
-            .range(start.as_slice()..=end.as_slice())
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let Some(first) = iter.next() else {
-            return Ok(None);
-        };
-        let (ck, cv) = first.map_err(|e| StorageError::Redb(e.to_string()))?;
-        let (_, mod_rev) = decode_composite_key(ck.value())?;
-        let rec: StoredVersionRecord = postcard::from_bytes(cv.value())?;
-        if rec.is_tombstone {
-            return Ok(None);
-        }
-        let value = if keys_only {
-            Vec::new()
-        } else {
-            (*self.cipher.open(key, mod_rev, &rec.envelope_value)?).clone()
-        };
-        Ok(Some(KeyValue {
-            key: key.to_vec(),
-            create_revision: rec.create_revision,
-            mod_revision: mod_rev,
-            version: rec.version,
-            value,
-            lease: rec.lease,
-        }))
-    }
-
     #[allow(clippy::too_many_lines)]
     fn scan_table_at_revision<T>(
         &self,
@@ -1861,7 +1910,9 @@ impl RedbMvccEngine {
     {
         // Single-key point query: exact O(log N) B-Tree range seek.
         if req.range_end.is_empty() {
-            let found = self.lookup_key_at_rev(tbl, &req.key, target_rev, req.keys_only)?;
+            let found = self
+                .cipher
+                .lookup_key_at_rev(tbl, &req.key, target_rev, req.keys_only)?;
             return match found {
                 Some(kv) => Ok(RangeResponse {
                     header,
@@ -1950,9 +2001,12 @@ impl RedbMvccEngine {
                         more = true;
                     }
                 }
-            } else if let Some(hist_kv) =
-                self.lookup_key_at_rev(tbl, &cur_key, target_rev, req.keys_only || !need_kv)?
-            {
+            } else if let Some(hist_kv) = self.cipher.lookup_key_at_rev(
+                tbl,
+                &cur_key,
+                target_rev,
+                req.keys_only || !need_kv,
+            )? {
                 total_count += 1;
                 if need_kv {
                     kvs.push(hist_kv);
