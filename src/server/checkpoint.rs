@@ -1,10 +1,15 @@
+use std::path::Path;
+use std::time::Duration;
+
 use aws_lc_rs::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{ChoDaemonToml, ChoError, config};
-use crate::proto::{ClusterMember, KeyValue};
+use crate::client::ChoClient;
+use crate::proto::{ClusterMember, KeyValue, MaintenanceStatus, RangeRequest};
 use crate::raft::RaftCommand;
+use crate::storage::mvcc::READABLE_FORMATS;
 use crate::storage::{StorageError, ValueCipher, mvcc::checkpoint, wal};
 
 #[doc = "A stopped node's durable position and proof of a specific non-leased record."]
@@ -25,6 +30,69 @@ pub struct Checkpoint {
 fn fingerprint(kv: &KeyValue) -> Result<Vec<u8>, StorageError> {
     let record = Zeroizing::new(postcard::to_stdvec(kv)?);
     Ok(digest(&SHA256, &record).as_ref().to_vec())
+}
+
+#[doc = "Probe the local Unix socket without a leader or network fallback."]
+#[doc = "# Errors"]
+#[doc = "Fails on timeout, local RPC failure, or divergence from the supplied checkpoint."]
+pub async fn probe_local(
+    socket: &Path,
+    expected: Option<&Checkpoint>,
+) -> Result<MaintenanceStatus, ChoError> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let client = ChoClient::connect_unix(socket).await?;
+        let status = client.status().await?;
+        if status.db_size_in_use == 0 {
+            return Err(StorageError::Integrity("local storage unavailable".to_owned()).into());
+        }
+        let mut request = RangeRequest::point(
+            expected.map_or_else(|| vec![0], |point| point.key.as_bytes().to_vec()),
+        );
+        request.serializable = true;
+        request.count_only = expected.is_none();
+        let result = client.range(request).await?;
+        let same_node = |header: &crate::proto::ResponseHeader| {
+            header.cluster_id == status.header.cluster_id
+                && header.member_id == status.header.member_id
+                && header.revision >= status.header.revision
+        };
+        if !same_node(&result.header) {
+            return Err(
+                StorageError::Integrity("node changed during local probe".to_owned()).into(),
+            );
+        }
+        let Some(point) = expected else {
+            return Ok(status);
+        };
+        if !READABLE_FORMATS.contains(&point.format)
+            || status.header.cluster_id != point.cluster_id
+            || status.header.member_id != point.member_id
+            || status.raft_applied_index < point.commit_index
+            || status.raft_term < point.commit_term
+            || status.header.revision < point.revision
+        {
+            return Err(StorageError::Integrity(
+                "local identity or position differs from checkpoint".to_owned(),
+            )
+            .into());
+        }
+        let members = client.member_list(false).await?;
+        if !same_node(&members.header) || members.members != point.members {
+            return Err(StorageError::Integrity(
+                "local membership differs from checkpoint".to_owned(),
+            )
+            .into());
+        }
+        let [record] = result.kvs.as_slice() else {
+            return Err(StorageError::Integrity("checkpoint record missing".to_owned()).into());
+        };
+        if fingerprint(record)? != point.record_sha256 {
+            return Err(StorageError::Integrity("checkpoint record changed".to_owned()).into());
+        }
+        Ok(status)
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "local Cho probe timed out"))?
 }
 
 impl Checkpoint {

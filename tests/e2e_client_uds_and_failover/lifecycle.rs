@@ -219,3 +219,73 @@ async fn new_and_legacy_formats_open_but_unknown_formats_fail_closed() {
     assert!(start().await.is_err());
     assert!(!dir.join("run/cho.sock").exists());
 }
+
+#[test]
+fn readiness_rejects_stale_and_unresponsive_local_sockets() {
+    use std::os::unix::net::UnixListener;
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("stale.sock");
+    let probe = || run(tmp.path(), &["ctl", "--socket", "stale.sock", "ready"]);
+    let listener = UnixListener::bind(&path).unwrap();
+    let stalled = probe();
+    assert!(String::from_utf8_lossy(&stalled.stderr).contains("timed out"));
+    drop(listener);
+    assert!(!probe().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_readiness_survives_missing_quorum_and_checks_restored_records() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let config = ChoDaemonToml::from_toml_path(&write_config(dir)).unwrap();
+    let mut cfg = config.clone().into_node_config().unwrap();
+    let ready = || run(dir, &["ctl", "--socket", "run/cho.sock", "ready"]);
+    let check = || {
+        run(
+            dir,
+            &[
+                "ctl",
+                "--socket",
+                "run/cho.sock",
+                "ready",
+                "--checkpoint",
+                "point",
+            ],
+        )
+    };
+    let node = ChoNodeHandle::start_node(cfg.clone()).await.unwrap();
+    let client = ChoClient::connect_unix(dir.join("run/cho.sock"))
+        .await
+        .unwrap();
+    let record = PutRequest::new(KEY.as_bytes().to_vec(), b"witness".to_vec());
+    client.put(record.clone()).await.unwrap();
+    node.shutdown().await.unwrap();
+    let proof = cho::server::Checkpoint::capture(&config, KEY).unwrap();
+    fs::write(dir.join("point"), serde_json::to_vec(&proof).unwrap()).unwrap();
+    let node = ChoNodeHandle::start_node(cfg.clone()).await.unwrap();
+    client
+        .put(PutRequest::new(b"unrelated".to_vec(), vec![1]))
+        .await
+        .unwrap();
+    assert_eq!(success(&check())["header"]["revision"], 3);
+    client.put(record).await.unwrap();
+    assert!(!check().status.success());
+    node.shutdown().await.unwrap();
+    cfg.data_dir = dir.join("isolated");
+    cfg.initial_cluster = [7, 8, 9]
+        .map(|id| cho::proto::ClusterMember {
+            id,
+            peer_urls: vec![format!("quic://127.0.0.1:{id}")],
+            ..Default::default()
+        })
+        .into();
+    let isolated = ChoNodeHandle::start_node(cfg).await.unwrap();
+    assert_eq!(success(&ready())["leader"], 0);
+    assert!(!check().status.success());
+    let volume = dir.join("isolated/mvcc.redb");
+    fs::rename(&volume, dir.join("detached")).unwrap();
+    let missing = ready();
+    fs::rename(dir.join("detached"), volume).unwrap();
+    isolated.shutdown().await.unwrap();
+    assert!(!missing.status.success());
+}

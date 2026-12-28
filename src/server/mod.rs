@@ -17,7 +17,7 @@ use crate::storage::{ChoCongestionController, MvccConfig, RedbMvccEngine, Region
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{Checkpoint, probe_local};
 pub use config::{ChoDaemonToml, ChoError, ChoNodeConfig, ChoTlsConfig};
 
 /// Running `cho` consensus node handle owning the `:2379` mTLS gRPC/fast-path listener, `:2380`

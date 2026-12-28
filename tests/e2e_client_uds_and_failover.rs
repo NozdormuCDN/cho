@@ -387,7 +387,10 @@ async fn cho_daemon_hearthstone_toml_auto_kek_uds_perms_and_sigterm_graceful_flu
     fs::write(&toml_path, toml_body).unwrap();
 
     let bin = env!("CARGO_BIN_EXE_cho");
-    let mut child = std::process::Command::new(bin)
+    let mut command = std::process::Command::new(bin);
+    #[cfg(target_os = "linux")]
+    let receive = notifications(&mut command);
+    let mut child = command
         .arg("daemon")
         .arg("--config")
         .arg(&toml_path)
@@ -425,6 +428,9 @@ async fn cho_daemon_hearthstone_toml_auto_kek_uds_perms_and_sigterm_graceful_flu
         .unwrap();
     drop(client);
 
+    #[cfg(target_os = "linux")]
+    let first = [receive(), receive()];
+
     let pid_s = child.id().to_string();
     let kill_st = std::process::Command::new("kill")
         .args(["-TERM", &pid_s])
@@ -436,8 +442,34 @@ async fn cho_daemon_hearthstone_toml_auto_kek_uds_perms_and_sigterm_graceful_flu
         .await
         .unwrap();
     assert!(exit_status.success(), "cho daemon must exit 0 on SIGTERM");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(first[0], b"READY=1");
+        assert_eq!(first[1], b"WATCHDOG=1");
+        assert!((0..12).any(|_| receive() == b"STOPPING=1"));
+    }
     assert!(
         !run_sock.exists(),
         "cho.sock must be unlinked on SIGTERM shutdown"
     );
+}
+
+#[cfg(target_os = "linux")]
+fn notifications(command: &mut std::process::Command) -> impl Fn() -> Vec<u8> + use<> {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let name = format!("cho-test-{}", std::process::id());
+    let receiver =
+        UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    command
+        .env("NOTIFY_SOCKET", format!("@{name}"))
+        .env("WATCHDOG_USEC", "200000");
+    move || {
+        let mut buf = [0; 128];
+        let n = receiver.recv(&mut buf).unwrap_or(0);
+        buf[..n].to_vec()
+    }
 }
