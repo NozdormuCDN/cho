@@ -284,6 +284,7 @@ impl RaftStateMachine<RaftTypes> for Machine {
                 .install_snapshot(&snap)
                 .map_err(io::Error::other)?;
             *leases = Leases::restore(machine.member, snap.leases);
+            machine.watch_hub.snapshot_installed();
             Ok(())
         })
         .await

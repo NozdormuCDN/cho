@@ -168,6 +168,15 @@ async fn joint_membership_and_lease_grants_survive_a_pinned_image_and_restart() 
     assert_eq!(snapshot.leases[0].grant_index, 2);
     assert_eq!(snapshot.key_versions[0].plaintext_value, [7]);
     let mut follower = open(4);
+    let mut sub = follower.watch_hub.subscribe(
+        crate::proto::WatchCreateRequest {
+            key: vec![1],
+            ..Default::default()
+        },
+        4,
+        Arc::new(|| 3),
+    );
+    assert!(sub.rx.recv().await.unwrap().created);
     let mut invalid = snapshot.clone();
     invalid.leases[0].grant_index = 4;
     assert!(
@@ -181,6 +190,15 @@ async fn joint_membership_and_lease_grants_survive_a_pinned_image_and_restart() 
         .install_snapshot(&image.meta, Image::Received(snapshot.clone()))
         .await
         .unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), sub.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.header.revision, 2);
+    assert_eq!(event.events[0].kv.value, [7]);
+    drop(sub);
+    follower.watch_hub.close_all();
+    tokio::task::yield_now().await;
     drop(follower);
     let mut recovered = open(4);
     assert_eq!(recovered.applied_state().await.unwrap(), expected);
@@ -298,4 +316,80 @@ async fn ordered_apply_matches_serial_across_conflicts_and_restart() {
         let observed = (snap, events);
         assert_eq!(&observed, oracle.get_or_insert_with(|| observed.clone()));
     }
+}
+
+#[tokio::test]
+async fn slow_subscriptions_resume_or_cancel_at_the_compaction_floor() {
+    use crate::proto::{CompactRequest, WatchCreateRequest};
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let (_dir, _log, sm) = Builder.build().await.unwrap();
+    let subscribe = || {
+        sm.watch_hub.subscribe(
+            WatchCreateRequest {
+                key: vec![1],
+                prev_kv: true,
+                ..Default::default()
+            },
+            1,
+            Arc::new(|| 1),
+        )
+    };
+    let mut live = subscribe();
+    let mut compacted = subscribe();
+    let mut paused = subscribe();
+    for stream in [&mut live, &mut compacted, &mut paused] {
+        assert!(stream.rx.recv().await.unwrap().created);
+    }
+    for n in 1..=128u8 {
+        let req = PutRequest::new(vec![1], vec![n]);
+        let (_, change) = sm.mvcc.apply_put(u64::from(n), 1, 1, &req).unwrap();
+        sm.watch_hub.publish(change.unwrap());
+        if n < 4 {
+            tokio::task::yield_now().await;
+        }
+    }
+    for n in 1..=128u8 {
+        let update = timeout(Duration::from_secs(1), live.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.header.revision, u64::from(n) + 1);
+        assert_eq!(update.events[0].kv.value, [n]);
+        if n > 1 {
+            assert_eq!(update.events[0].prev_kv.as_ref().unwrap().value, [n - 1]);
+        }
+    }
+    sm.mvcc
+        .apply_compact(
+            129,
+            1,
+            1,
+            &CompactRequest {
+                revision: 120,
+                physical: true,
+            },
+        )
+        .unwrap();
+    let canceled = timeout(Duration::from_secs(1), async {
+        loop {
+            let item = compacted.rx.recv().await.unwrap();
+            if item.canceled {
+                return item;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(canceled.compact_revision, 120);
+    assert!(compacted.rx.recv().await.is_none());
+    assert_eq!(paused.rx.len(), 1);
+    sm.watch_hub.close_all();
+    timeout(Duration::from_secs(1), async {
+        while !paused.rx.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

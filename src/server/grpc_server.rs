@@ -2,7 +2,6 @@
 //! length-prefixed Protobuf frames and HTTP/2 trailers) and `cho` native `postcard` fast-path RPCs
 //! (`/cho.v1.Fast/{Call,Watch}`), strictly enforcing client certificates via `WebPkiClientVerifier`.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,7 +20,7 @@ use crate::proto::{
     ChoFastRequest, ChoFastResponse, CompactRequest, DeleteRangeRequest, LeaseGrantRequest,
     LeaseKeepAliveRequest, LeaseRevokeRequest, LeaseTimeToLiveRequest, MemberAddRequest,
     MemberListRequest, MemberPromoteRequest, MemberRemoveRequest, PutRequest, RangeRequest,
-    SnapshotChunk, TxnRequest, WatchRequest, WatchStreamItem,
+    SnapshotChunk, TxnRequest, WatchRequest,
 };
 use crate::raft::{RaftNode, RaftTlsMaterial, build_mtls_server_config};
 use bytes::Bytes;
@@ -31,9 +30,8 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use parking_lot::Mutex;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::server::config::ChoError;
@@ -217,7 +215,7 @@ async fn handle_fast_watch(
     };
 
     let mut sub = raft.subscribe_watch_live(create);
-    let (tx, rx) = mpsc::channel(128);
+    let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -527,146 +525,55 @@ fn handle_grpc_keepalive_stream(
     grpc_streaming_response(rx)
 }
 
-#[allow(clippy::too_many_lines)]
 fn handle_grpc_watch_stream(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<FrameChannelBody> {
-    let mut body = req.into_body();
-    let (tx, rx) = mpsc::channel(256);
-
+    let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
-        let mut dec = GrpcFrameDecoder::new(DEFAULT_MAX_GRPC_FRAME_BYTES);
-        let cancels: Arc<Mutex<HashMap<i64, oneshot::Sender<()>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
-        loop {
-            let next_f = tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                f = body.frame() => f,
-            };
-            let Some(Ok(frame)) = next_f else {
-                break;
-            };
-            if let Ok(data) = frame.into_data() {
-                dec.push_chunk(&data);
+        let decoder = GrpcFrameDecoder::new(DEFAULT_MAX_GRPC_FRAME_BYTES);
+        let requests = futures_util::stream::try_unfold(
+            (req.into_body(), decoder),
+            |(mut body, mut decoder)| async move {
                 loop {
-                    let parsed = match dec.next_message::<WatchRequest>() {
-                        Ok(Some(m)) => m,
-                        Ok(None) => break,
-                        Err(e) => {
-                            let _ = tx
-                                .send(Ok(Frame::trailers(build_grpc_trailers(
-                                    GrpcStatus::InvalidArgument,
-                                    Some(&e.to_string()),
-                                ))))
-                                .await;
-                            return;
-                        }
+                    if let Some(request) = decoder.next_message::<WatchRequest>()? {
+                        return Ok::<_, crate::proto::grpc::GrpcError>(Some((
+                            request,
+                            (body, decoder),
+                        )));
+                    }
+                    let Some(Ok(frame)) = body.frame().await else {
+                        return Ok(None);
                     };
-
-                    match parsed {
-                        WatchRequest::Create(create) => {
-                            let mut sub = raft.subscribe_watch_live(create);
-                            let wid = sub.watch_id;
-                            let (cancel_tx, mut cancel_rx) = oneshot::channel();
-                            cancels.lock().insert(wid, cancel_tx);
-
-                            let tx_sub = tx.clone();
-                            let cancels_sub = Arc::clone(&cancels);
-                            tokio::spawn(async move {
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        () = tx_sub.closed() => break,
-                                        _ = &mut cancel_rx => break,
-                                        maybe_item = sub.rx.recv() => {
-                                            let Some(item) = maybe_item else {
-                                                break;
-                                            };
-                                            let is_canceled = item.canceled;
-                                            if tx_sub
-                                                .send(Ok(Frame::data(encode_grpc_message(&item))))
-                                                .await
-                                                .is_err()
-                                                || is_canceled
-                                            {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                cancels_sub.lock().remove(&wid);
-                            });
-                        }
-                        WatchRequest::Cancel { watch_id } => {
-                            if let Some(cancel_tx) = cancels.lock().remove(&watch_id) {
-                                let _ = cancel_tx.send(());
-                            }
-                            let hdr = raft.mvcc().make_header(
-                                raft.node_id(),
-                                raft.current_term(),
-                                raft.mvcc().current_revision(),
-                            );
-                            let canceled_item = WatchStreamItem {
-                                header: hdr,
-                                watch_id,
-                                created: false,
-                                canceled: true,
-                                compact_revision: 0,
-                                cancel_reason: String::new(),
-                                events: Vec::new(),
-                            };
-                            if tx
-                                .send(Ok(Frame::data(encode_grpc_message(&canceled_item))))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        WatchRequest::Progress => {
-                            let hdr = raft.mvcc().make_header(
-                                raft.node_id(),
-                                raft.current_term(),
-                                raft.mvcc().current_revision(),
-                            );
-                            let prog = WatchStreamItem {
-                                header: hdr,
-                                watch_id: -1,
-                                created: false,
-                                canceled: false,
-                                compact_revision: 0,
-                                cancel_reason: String::new(),
-                                events: Vec::new(),
-                            };
-                            if tx
-                                .send(Ok(Frame::data(encode_grpc_message(&prog))))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
+                    if let Ok(data) = frame.into_data() {
+                        decoder.push_chunk(&data);
                     }
                 }
-            }
-        }
-
-        // Client closed write half: cancel remaining watchers and emit clean OK trailers.
-        let drained: Vec<_> = cancels.lock().drain().map(|(_, c)| c).collect();
-        for c in drained {
-            let _ = c.send(());
-        }
-        let _ = tx
-            .send(Ok(Frame::trailers(build_grpc_trailers(
-                GrpcStatus::Ok,
-                None,
-            ))))
-            .await;
+            },
+        );
+        let output = &tx;
+        let serve = raft.watch_hub().serve(
+            raft.node_id(),
+            || raft.current_term(),
+            requests,
+            |item| async move {
+                output
+                    .send(Ok(Frame::data(encode_grpc_message(&item))))
+                    .await
+                    .is_ok()
+            },
+        );
+        let trailers = tokio::select! {
+            () = tx.closed() => return,
+            _ = shutdown_rx.changed() => return,
+            result = serve => match result {
+                Ok(()) => build_grpc_trailers(GrpcStatus::Ok, None),
+                Err(error) => build_grpc_trailers(GrpcStatus::InvalidArgument, Some(&error.to_string())),
+            },
+        };
+        let _ = tx.send(Ok(Frame::trailers(trailers))).await;
     });
-
     grpc_streaming_response(rx)
 }
 

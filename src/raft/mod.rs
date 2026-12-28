@@ -11,6 +11,7 @@ pub mod tls;
 #[doc = "Windlord QUIC transport for `OpenRaft` peers."]
 pub mod transport;
 pub mod types;
+#[doc = "Ordered Watch streams over live batches and retained MVCC history."]
 pub mod watch;
 
 pub use node::RaftNode;
