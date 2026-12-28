@@ -98,10 +98,10 @@ impl Link {
         body: &[u8],
         timeout: Duration,
     ) -> Result<Response, Failure> {
-        let (mut send, mut recv, url) = self
+        let (mut send, mut recv, peer) = self
             .net
             .client
-            .open_replication_stream(&self.urls, timeout)
+            .open_stream(&self.urls, timeout)
             .await
             .map_err(unreachable)?;
         let result = tokio::time::timeout(timeout, async {
@@ -121,7 +121,7 @@ impl Link {
         .map_err(unreachable)
         .and_then(std::convert::identity);
         if result.is_err() {
-            self.net.client.evict_peer(&url);
+            self.net.client.evict(&peer);
         }
         result
     }

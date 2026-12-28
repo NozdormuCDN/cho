@@ -278,6 +278,12 @@ impl RaftNode {
         self.network.client.observed_rtt(peer_urls)
     }
 
+    #[doc = "Returns observed replication traffic for diagnostics on the current connection."]
+    #[must_use]
+    pub fn peer_acknowledgement(&self, peer_urls: &[String]) -> Option<super::transport::PeerAck> {
+        self.network.client.observed_ack(peer_urls)
+    }
+
     async fn admit_write(&self) -> Result<crate::storage::WriteAdmissionPermit, ChoWireError> {
         tokio::time::timeout(
             self.commit_timeout(),

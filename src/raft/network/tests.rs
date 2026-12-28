@@ -102,6 +102,9 @@ async fn pipeline_bounds_the_window_and_isolates_cancelled_replies() {
             Some(id(2, 8))
         );
         assert!(second.next().await.is_none());
+        drop(second);
+        let observed = link.net.client.observed_ack(&link.urls).unwrap();
+        assert_eq!((observed.leader_term, observed.log_index), (2, 9));
     };
     timeout(Duration::from_secs(3), async {
         tokio::join!(server, replica)
@@ -263,4 +266,44 @@ async fn a_flow_controlled_frame_cannot_block_an_earlier_ack() {
     timeout(Duration::from_secs(3), async { tokio::join!(server, send) })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn acknowledgement_observations_converge_only_within_their_connection() {
+    use crate::raft::transport::PeerAck;
+    let (link, server) = peers();
+    let client = &link.net.client;
+    let accept = async {
+        let first = server.accept().await.unwrap().await.unwrap();
+        let next = server.accept().await.unwrap().await.unwrap();
+        (first, next)
+    };
+    let observe = async {
+        let open = || client.open_stream(&link.urls, Duration::from_secs(1));
+        let (_, _, first) = open().await.unwrap();
+        let ack = |leader_term, log_index| PeerAck {
+            leader_term,
+            log_index,
+        };
+        for (term, index) in [(3, 50), (3, 49), (3, 50), (2, 60), (4, 10), (3, 77)] {
+            first.observe(term, index);
+        }
+        assert_eq!(client.observed_ack(&link.urls), Some(ack(4, 10)));
+        client.evict(&first);
+        let (_, _, next) = open().await.unwrap();
+        assert_eq!(client.observed_ack(&link.urls), None);
+        for (term, index) in [(4, 10), (2, 60), (3, 49), (3, 77), (3, 50)] {
+            next.observe(term, index);
+        }
+        first.observe(5, 110);
+        client.evict(&first);
+        assert_eq!(client.observed_ack(&link.urls), Some(ack(4, 10)));
+        next.observe(4, 11);
+        assert_eq!(client.observed_ack(&link.urls), Some(ack(4, 11)));
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(accept, observe)
+    })
+    .await
+    .unwrap();
 }

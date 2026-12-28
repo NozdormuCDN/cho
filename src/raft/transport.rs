@@ -51,6 +51,31 @@ fn build_windlord_transport_config(
     Arc::new(cfg)
 }
 
+#[doc = "Highest observed append acknowledgement on a live QUIC connection, for diagnostics only."]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub struct PeerAck {
+    #[doc = "Leader term of the request."]
+    pub leader_term: u64,
+    #[doc = "One-based local log position echoed by the peer."]
+    pub log_index: u64,
+}
+
+pub(super) struct Peer {
+    url: String,
+    conn: Connection,
+    ack: Mutex<Option<PeerAck>>,
+}
+
+impl Peer {
+    pub(super) fn observe(&self, leader_term: u64, log_index: u64) {
+        let mut ack = self.ack.lock();
+        *ack = (*ack).max(Some(PeerAck {
+            leader_term,
+            log_index,
+        }));
+    }
+}
+
 /// Connection-pooled `:2380` native QUIC mTLS peer client backed by `windlord::quinn`
 /// (`SSCP-PROB`) with lock-free telemetry and per-peer RTT observation.
 pub struct PeerClient {
@@ -59,7 +84,7 @@ pub struct PeerClient {
     max_window_bytes: u64,
     endpoint_v4: Mutex<Option<Endpoint>>,
     endpoint_v6: Mutex<Option<Endpoint>>,
-    conns: Mutex<HashMap<String, Connection>>,
+    conns: Mutex<HashMap<String, Arc<Peer>>>,
 }
 
 impl std::fmt::Debug for PeerClient {
@@ -124,18 +149,32 @@ impl PeerClient {
     /// Returns the live QUIC smoothed RTT observed to any active connection matching `peer_urls`.
     #[must_use]
     pub fn observed_rtt(&self, peer_urls: &[String]) -> Option<Duration> {
-        let guard = self.conns.lock();
-        for url in peer_urls {
-            if let Some(conn) = guard.get(url)
-                && conn.close_reason().is_none()
-            {
-                let rtt = conn.rtt();
-                if rtt > Duration::ZERO {
-                    return Some(rtt);
-                }
-            }
+        self.observe_active(peer_urls, |peer| {
+            let rtt = peer.conn.rtt();
+            (!rtt.is_zero()).then_some(rtt)
+        })
+    }
+
+    pub(super) fn observed_ack(&self, peer_urls: &[String]) -> Option<PeerAck> {
+        self.observe_active(peer_urls, |peer| *peer.ack.lock())
+    }
+
+    fn observe_active<T>(&self, urls: &[String], read: impl Fn(&Peer) -> Option<T>) -> Option<T> {
+        let connections = self.conns.lock();
+        urls.iter()
+            .filter_map(|url| connections.get(url))
+            .filter(|peer| peer.conn.close_reason().is_none())
+            .find_map(|peer| read(peer))
+    }
+
+    pub(super) fn evict(&self, peer: &Arc<Peer>) {
+        let mut connections = self.conns.lock();
+        if connections
+            .get(&peer.url)
+            .is_some_and(|current| Arc::ptr_eq(current, peer))
+        {
+            connections.remove(&peer.url);
         }
-        None
     }
 
     /// Evicts cached QUIC connections matching `url`.
@@ -145,9 +184,9 @@ impl PeerClient {
 
     /// Gracefully closes cached client QUIC connections and endpoints.
     pub fn close_all(&self) {
-        let conns: Vec<Connection> = self.conns.lock().drain().map(|(_, c)| c).collect();
-        for conn in conns {
-            conn.close(0u32.into(), b"shutdown");
+        let conns = std::mem::take(&mut *self.conns.lock());
+        for peer in conns.into_values() {
+            peer.conn.close(0u32.into(), b"shutdown");
         }
         if let Some(ep) = self.endpoint_v4.lock().take() {
             ep.close(0u32.into(), b"shutdown");
@@ -168,43 +207,46 @@ impl PeerClient {
         peer_urls: &[String],
         timeout: Duration,
     ) -> Result<(SendStream, RecvStream, String), RaftError> {
-        let mut last_err = String::from("peer has no advertised peer_urls");
+        let (send, recv, peer) = self.open_stream(peer_urls, timeout).await?;
+        Ok((send, recv, peer.url.clone()))
+    }
+
+    pub(super) async fn open_stream(
+        &self,
+        peer_urls: &[String],
+        timeout: Duration,
+    ) -> Result<(SendStream, RecvStream, Arc<Peer>), RaftError> {
+        let mut last = RaftError::Transport("peer has no advertised peer_urls".to_owned());
         for url in peer_urls {
-            let attempt = async {
-                let conn = self.get_or_connect(url).await?;
-                conn.open_bi()
-                    .await
-                    .map_err(|e| RaftError::Transport(format!("QUIC open_bi to {url}: {e}")))
-            };
-            match tokio::time::timeout(timeout, attempt).await {
-                Ok(Ok((send, recv))) => return Ok((send, recv, url.clone())),
-                Ok(Err(_)) => {
-                    self.conns.lock().remove(url);
-                    let retry = async {
-                        let conn = self.get_or_connect(url).await?;
-                        conn.open_bi().await.map_err(|e| {
-                            RaftError::Transport(format!("QUIC open_bi retry to {url}: {e}"))
-                        })
-                    };
-                    match tokio::time::timeout(timeout, retry).await {
-                        Ok(Ok((send, recv))) => return Ok((send, recv, url.clone())),
-                        Ok(Err(e2)) => {
-                            self.conns.lock().remove(url);
-                            last_err = e2.to_string();
-                        }
-                        Err(_) => {
-                            self.conns.lock().remove(url);
-                            last_err = format!("QUIC open_bi timeout to {url}");
-                        }
+            for _ in 0..2 {
+                let deadline = tokio::time::Instant::now() + timeout;
+                let peer = match tokio::time::timeout_at(deadline, self.get_or_connect(url)).await {
+                    Ok(Ok(peer)) => peer,
+                    Ok(Err(err)) => {
+                        last = err;
+                        continue;
                     }
-                }
-                Err(_) => {
-                    self.conns.lock().remove(url);
-                    last_err = format!("QUIC open_bi timeout to {url}");
+                    Err(_) => {
+                        last = RaftError::Transport(format!("QUIC connection timeout to {url}"));
+                        break;
+                    }
+                };
+                let result = tokio::time::timeout_at(deadline, peer.conn.open_bi()).await;
+                match result {
+                    Ok(Ok((send, recv))) => return Ok((send, recv, peer)),
+                    Ok(Err(error)) => {
+                        last = RaftError::Transport(format!("QUIC open_bi to {url}: {error}"));
+                        self.evict(&peer);
+                    }
+                    Err(_) => {
+                        last = RaftError::Transport(format!("QUIC open_bi timeout to {url}"));
+                        self.evict(&peer);
+                        break;
+                    }
                 }
             }
         }
-        Err(RaftError::Transport(last_err))
+        Err(last)
     }
 
     fn get_or_init_endpoint(&self, is_ipv6: bool) -> Result<Endpoint, RaftError> {
@@ -234,9 +276,9 @@ impl PeerClient {
         Ok(ep)
     }
 
-    async fn get_or_connect(&self, base_url: &str) -> Result<Connection, RaftError> {
+    async fn get_or_connect(&self, base_url: &str) -> Result<Arc<Peer>, RaftError> {
         if let Some(existing) = self.conns.lock().get(base_url).cloned()
-            && existing.close_reason().is_none()
+            && existing.conn.close_reason().is_none()
         {
             return Ok(existing);
         }
@@ -249,8 +291,19 @@ impl PeerClient {
         let conn = connecting
             .await
             .map_err(|e| RaftError::Transport(format!("QUIC mTLS handshake {addr}: {e}")))?;
-        self.conns.lock().insert(base_url.to_owned(), conn.clone());
-        Ok(conn)
+        let mut connections = self.conns.lock();
+        if let Some(current) = connections.get(base_url)
+            && current.conn.close_reason().is_none()
+        {
+            return Ok(current.clone());
+        }
+        let peer = Arc::new(Peer {
+            url: base_url.to_owned(),
+            conn,
+            ack: Mutex::default(),
+        });
+        connections.insert(peer.url.clone(), peer.clone());
+        Ok(peer)
     }
 }
 

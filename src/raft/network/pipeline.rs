@@ -1,4 +1,6 @@
+use crate::raft::transport::Peer;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::stream::{Fuse, FusedStream};
@@ -14,6 +16,7 @@ use crate::proto::fast_rpc::{FAST_HEADER_LEN, encode_fast_frame};
 use crate::storage::wal::LogId;
 
 struct Inflight {
+    term: u64,
     previous: Option<LogId>,
     last: Option<LogId>,
     bytes: usize,
@@ -23,6 +26,7 @@ impl Inflight {
     fn encode(req: &AppendEntriesRequest<RaftTypes>) -> Result<(Self, Bytes), Failure> {
         let frame = encode_fast_frame(req, FRAME - FAST_HEADER_LEN).map_err(unreachable)?;
         let item = Self {
+            term: req.vote.leader_id.term,
             previous: req.prev_log_id,
             last: req.last_log_id(),
             bytes: frame.len(),
@@ -33,7 +37,7 @@ impl Inflight {
 
 pub(super) struct Pipeline<'a, S> {
     peer: &'a Link,
-    url: String,
+    connection: Arc<Peer>,
     send: SendStream,
     recv: RecvStream,
     input: Fuse<S>,
@@ -52,10 +56,10 @@ where
         input: S,
         deadline: Duration,
     ) -> Result<Self, Failure> {
-        let (mut send, recv, url) = peer
+        let (mut send, recv, connection) = peer
             .net
             .client
-            .open_replication_stream(&peer.urls, deadline)
+            .open_stream(&peer.urls, deadline)
             .await
             .map_err(unreachable)?;
         let header = (peer.net.cluster, peer.target, Request::Pipeline);
@@ -63,10 +67,10 @@ where
             .await
             .map_err(unreachable)
             .and_then(|result| result.map_err(unreachable))
-            .inspect_err(|_| peer.net.client.evict_peer(&url))?;
+            .inspect_err(|_| peer.net.client.evict(&connection))?;
         Ok(Self {
             peer,
-            url,
+            connection,
             send,
             recv,
             input: input.fuse(),
@@ -94,7 +98,7 @@ where
             .map_err(unreachable)
             .and_then(std::convert::identity);
         if result.is_err() {
-            self.peer.net.client.evict_peer(&self.url);
+            self.peer.net.client.evict(&self.connection);
         }
         let ack = result?;
         self.rejected = ack.is_err();
@@ -148,6 +152,10 @@ where
             Ok(log) if log != sent.last => Err(unreachable("unexpected acknowledged log")),
             Err(StreamAppendError::Conflict(log)) if Some(log) != sent.previous => {
                 Err(unreachable("unexpected log conflict"))
+            }
+            Ok(Some(log)) => {
+                self.connection.observe(sent.term, log.index + 1);
+                Ok(Ok(Some(log)))
             }
             _ => Ok(ack.map_err(Into::into)),
         }
