@@ -29,6 +29,38 @@ const RECORD_LOG_ENTRY: u8 = 1;
 const RECORD_HARD_STATE: u8 = 2;
 const RECORD_TRUNCATE_FROM: u8 = 3;
 
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum IoFault {
+    Write,
+    Short(usize),
+    Sync,
+    Pause(Arc<std::sync::Barrier>),
+}
+
+#[cfg(test)]
+impl IoFault {
+    fn write(self, file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
+        match self {
+            Self::Write => return Err(std::io::Error::other("injected write failure")),
+            Self::Short(length) => {
+                write_all_at(file, &bytes[..length.min(bytes.len())], offset)?;
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            Self::Sync => {
+                write_all_at(file, bytes, offset)?;
+                return Err(std::io::Error::other("injected sync failure"));
+            }
+            Self::Pause(barrier) => {
+                write_all_at(file, bytes, offset)?;
+                barrier.wait();
+                barrier.wait();
+            }
+        }
+        file.sync_data()
+    }
+}
+
 /// Persistent Raft hard state stored inside [`RegionWal`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalHardState {
@@ -64,16 +96,25 @@ struct EntryLocation {
 struct SegmentMeta {
     file: Arc<File>,
     path: PathBuf,
-    min_index: u64,
-    max_index: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct WalIndex {
+    hard_state_segment: Option<u64>,
     entries: BTreeMap<u64, EntryLocation>,
     hard_state: WalHardState,
     compacted_index: u64,
     compacted_term: u64,
+}
+
+impl WalIndex {
+    fn advance_floor(&mut self, index: u64, term: u64) {
+        if index >= self.compacted_index {
+            self.compacted_index = index;
+            self.compacted_term = term;
+            self.entries = self.entries.split_off(&index.saturating_add(1));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -86,6 +127,7 @@ struct StagedEntryMeta {
 
 #[derive(Debug)]
 struct WalWriterState {
+    failed: bool,
     segments: BTreeMap<u64, SegmentMeta>,
     active_segment_id: u64,
     active_offset: u64,
@@ -102,6 +144,8 @@ pub struct RegionWal {
     congestion: Arc<ChoCongestionController>,
     index: RwLock<WalIndex>,
     writer: Mutex<WalWriterState>,
+    #[cfg(test)]
+    pub(crate) next_io: Mutex<Option<IoFault>>,
 }
 
 impl RegionWal {
@@ -126,8 +170,7 @@ impl RegionWal {
         let mut seg_ids = list_segment_ids(&dir)?;
         seg_ids.sort_unstable();
 
-        let mut entries = BTreeMap::new();
-        let mut hard_state = WalHardState::default();
+        let mut index = WalIndex::default();
         let mut segments = BTreeMap::new();
         let mut active_segment_id = 0u64;
         let mut active_offset = 0u64;
@@ -143,21 +186,23 @@ impl RegionWal {
                     source,
                 })?;
             let file_arc = Arc::new(file);
-            let (valid_end, min_idx, max_idx) = recover_segment(
-                seg_id,
-                &file_arc,
-                &path,
-                &mut entries,
-                &mut hard_state,
-                Recovery::RepairTail,
-            )?;
+            let mode = if Some(&seg_id) == seg_ids.last() {
+                Recovery::RepairTail
+            } else {
+                Recovery::Closed
+            };
+            let valid_end = recover_segment(seg_id, &file_arc, &path, &mut index, mode)?;
+            if matches!(mode, Recovery::RepairTail) {
+                file_arc.sync_data().map_err(|source| StorageError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            }
             segments.insert(
                 seg_id,
                 SegmentMeta {
                     file: file_arc,
                     path,
-                    min_index: min_idx,
-                    max_index: max_idx,
                 },
             );
             active_segment_id = seg_id;
@@ -168,13 +213,11 @@ impl RegionWal {
             dir,
             segment_size_bytes: seg_size,
             congestion,
-            index: RwLock::new(WalIndex {
-                entries,
-                hard_state,
-                compacted_index: 0,
-                compacted_term: 0,
-            }),
+            index: RwLock::new(index),
+            #[cfg(test)]
+            next_io: Mutex::default(),
             writer: Mutex::new(WalWriterState {
+                failed: false,
                 segments,
                 active_segment_id,
                 active_offset,
@@ -206,14 +249,9 @@ impl RegionWal {
 
     /// Sets the compacted snapshot floor `(index, term)` for log queries after snapshot install.
     pub fn set_compacted_floor(&self, compacted_index: u64, compacted_term: u64) {
-        let mut idx = self.index.write();
-        if compacted_index >= idx.compacted_index {
-            idx.compacted_index = compacted_index;
-            idx.compacted_term = compacted_term;
-            let split_key = compacted_index.saturating_add(1);
-            let kept = idx.entries.split_off(&split_key);
-            idx.entries = kept;
-        }
+        self.index
+            .write()
+            .advance_floor(compacted_index, compacted_term);
     }
 
     /// Returns `(compacted_index, compacted_term)`.
@@ -258,7 +296,46 @@ impl RegionWal {
         entries: &[WalLogEntry],
         hard_state: Option<WalHardState>,
     ) -> Result<(), StorageError> {
+        self.with_writer(|w| self.stage_locked(w, entries, hard_state))
+    }
+
+    fn with_writer<T>(
+        &self,
+        operation: impl FnOnce(&mut WalWriterState) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
         let mut w = self.writer.lock();
+        if w.failed {
+            return Err(StorageError::Integrity(
+                "WAL requires recovery after a write failure".to_owned(),
+            ));
+        }
+        let result = operation(&mut w);
+        w.failed = matches!(
+            &result,
+            Err(StorageError::Io { .. } | StorageError::Integrity(_) | StorageError::Postcard(_))
+        );
+        result
+    }
+
+    fn stage_locked(
+        &self,
+        w: &mut WalWriterState,
+        entries: &[WalLogEntry],
+        hard_state: Option<WalHardState>,
+    ) -> Result<(), StorageError> {
+        if let Some(next) = hard_state {
+            let prev = w.staged_hard_state.unwrap_or_else(|| self.hard_state());
+            if next.term < prev.term
+                || next.commit_index < prev.commit_index
+                || (next.term == prev.term
+                    && prev.voted_for.is_some()
+                    && next.voted_for != prev.voted_for)
+            {
+                return Err(StorageError::InvalidArgument(
+                    "conflicting WAL hard state".to_owned(),
+                ));
+            }
+        }
         for entry in entries {
             let encoded_payload = postcard::to_stdvec(entry)?;
             let frame = encode_frame(
@@ -267,20 +344,7 @@ impl RegionWal {
                 u32::try_from(entry.term & 0xFFFF_FFFF).unwrap_or(0),
                 &encoded_payload,
             )?;
-            let frame_len = u64::try_from(frame.len()).unwrap_or(u64::MAX);
-            if !w.write_buf.is_empty()
-                && w.active_offset
-                    .saturating_add(u64::try_from(w.write_buf.len()).unwrap_or(0))
-                    .saturating_add(frame_len)
-                    > self.segment_size_bytes
-            {
-                self.flush_locked(&mut w, true)?;
-            }
-            if w.active_offset.saturating_add(frame_len) > self.segment_size_bytes
-                && w.active_offset > 0
-            {
-                self.rotate_segment_locked(&mut w)?;
-            }
+            self.reserve_frame(w, frame.len())?;
             let rel_offset = u64::try_from(w.write_buf.len()).unwrap_or(0);
             let total_len = u32::try_from(frame.len())
                 .map_err(|_| StorageError::InvalidArgument("WAL entry exceeds u32".to_owned()))?;
@@ -301,20 +365,7 @@ impl RegionWal {
                 u32::try_from(hs.commit_index & 0xFFFF_FFFF).unwrap_or(0),
                 &encoded_hs,
             )?;
-            let frame_len = u64::try_from(frame.len()).unwrap_or(u64::MAX);
-            if !w.write_buf.is_empty()
-                && w.active_offset
-                    .saturating_add(u64::try_from(w.write_buf.len()).unwrap_or(0))
-                    .saturating_add(frame_len)
-                    > self.segment_size_bytes
-            {
-                self.flush_locked(&mut w, true)?;
-            }
-            if w.active_offset.saturating_add(frame_len) > self.segment_size_bytes
-                && w.active_offset > 0
-            {
-                self.rotate_segment_locked(&mut w)?;
-            }
+            self.reserve_frame(w, frame.len())?;
             w.write_buf.extend_from_slice(&frame);
             w.staged_hard_state = Some(hs);
         }
@@ -327,8 +378,7 @@ impl RegionWal {
     ///
     /// Returns [`StorageError`] on disk write or `fdatasync` failure.
     pub fn flush_and_sync(&self) -> Result<(), StorageError> {
-        let mut w = self.writer.lock();
-        self.flush_locked(&mut w, true)
+        self.with_writer(|w| self.flush_locked(w))
     }
 
     /// Appends `entries` and optional `hard_state` and flushes them in a single `write_at` +
@@ -342,8 +392,10 @@ impl RegionWal {
         entries: &[WalLogEntry],
         hard_state: Option<WalHardState>,
     ) -> Result<(), StorageError> {
-        self.stage(entries, hard_state)?;
-        self.flush_and_sync()
+        self.with_writer(|w| {
+            self.stage_locked(w, entries, hard_state)?;
+            self.flush_locked(w)
+        })
     }
 
     /// Persists a suffix truncation removing all uncommitted log entries at `>= from_index`.
@@ -352,20 +404,20 @@ impl RegionWal {
     ///
     /// Returns [`StorageError`] on disk write or `fdatasync` failure.
     pub fn truncate_from(&self, from_index: u64) -> Result<(), StorageError> {
-        let mut w = self.writer.lock();
-        self.flush_locked(&mut w, false)?;
-        let frame = encode_frame(RECORD_TRUNCATE_FROM, from_index, 0, &[])?;
-        let frame_len = u64::try_from(frame.len()).unwrap_or(u64::MAX);
-        if w.active_offset.saturating_add(frame_len) > self.segment_size_bytes
-            && w.active_offset > 0
-        {
-            self.rotate_segment_locked(&mut w)?;
-        }
-        w.write_buf.extend_from_slice(&frame);
-        self.flush_locked(&mut w, true)?;
-        let mut idx = self.index.write();
-        let _ = idx.entries.split_off(&from_index);
-        Ok(())
+        self.with_writer(|w| {
+            self.flush_locked(w)?;
+            if from_index <= self.hard_state().commit_index.max(self.compacted_floor().0) {
+                return Err(StorageError::InvalidArgument(
+                    "cannot truncate a committed WAL entry".to_owned(),
+                ));
+            }
+            let frame = encode_frame(RECORD_TRUNCATE_FROM, from_index, 0, &[])?;
+            self.reserve_frame(w, frame.len())?;
+            w.write_buf.extend_from_slice(&frame);
+            self.flush_locked(w)?;
+            let _ = self.index.write().entries.split_off(&from_index);
+            Ok(())
+        })
     }
 
     /// Reads a single [`WalLogEntry`] at `log_index` via lock-free `FileExt::read_at` and verifies
@@ -423,52 +475,51 @@ impl RegionWal {
         Ok(out)
     }
 
-    /// Unlinks whole closed segment files whose `max_index <= compacted_log_index` after a Raft
-    /// snapshot, avoiding B-Tree page fragmentation.
+    #[doc = "Reclaims the closed segment prefix preceding retained entries and the latest hard state."]
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if unlinking an obsolete segment file fails.
     pub fn purge_segments_up_to(&self, compacted_log_index: u64) -> Result<usize, StorageError> {
-        self.set_compacted_floor_keep_term(compacted_log_index);
-        let mut w = self.writer.lock();
-        let active_id = w.active_segment_id;
-        let purge_ids: Vec<u64> = w
-            .segments
-            .iter()
-            .filter(|(seg_id, meta)| {
-                **seg_id != active_id && meta.max_index > 0 && meta.max_index <= compacted_log_index
-            })
-            .map(|(seg_id, _)| *seg_id)
-            .collect();
-
-        let mut unlinked = 0usize;
-        for seg_id in purge_ids {
-            if let Some(meta) = w.segments.remove(&seg_id) {
-                drop(meta.file);
-                if meta.path.exists() {
-                    fs::remove_file(&meta.path).map_err(|source| StorageError::Io {
-                        path: meta.path,
-                        source,
-                    })?;
+        self.with_writer(|w| {
+            self.flush_locked(w)?;
+            let retain_from = {
+                let mut idx = self.index.write();
+                if compacted_log_index > idx.compacted_index {
+                    let term = idx
+                        .entries
+                        .get(&compacted_log_index)
+                        .ok_or_else(|| {
+                            StorageError::InvalidArgument("missing WAL purge boundary".to_owned())
+                        })?
+                        .term;
+                    idx.advance_floor(compacted_log_index, term);
                 }
+                let state = idx.hard_state_segment.unwrap_or(w.active_segment_id);
+                idx.entries
+                    .values()
+                    .map(|loc| loc.segment_id)
+                    .min()
+                    .unwrap_or(w.active_segment_id)
+                    .min(state)
+            };
+            let mut unlinked = 0;
+            while let Some(first) = w.segments.first_entry() {
+                if *first.key() >= retain_from {
+                    break;
+                }
+                let segment = first.remove();
+                fs::remove_file(&segment.path).map_err(|source| StorageError::Io {
+                    path: segment.path,
+                    source,
+                })?;
                 unlinked += 1;
             }
-        }
-        Ok(unlinked)
-    }
-
-    fn set_compacted_floor_keep_term(&self, compacted_log_index: u64) {
-        let mut idx = self.index.write();
-        if compacted_log_index > idx.compacted_index {
-            if let Some(loc) = idx.entries.get(&compacted_log_index) {
-                idx.compacted_term = loc.term;
+            if unlinked != 0 {
+                self.sync_directory()?;
             }
-            idx.compacted_index = compacted_log_index;
-            let split_key = compacted_log_index.saturating_add(1);
-            let kept = idx.entries.split_off(&split_key);
-            idx.entries = kept;
-        }
+            Ok(unlinked)
+        })
     }
 
     /// Returns the number of segment files currently present in the WAL.
@@ -486,14 +537,36 @@ impl RegionWal {
             .saturating_mul(self.segment_size_bytes)
     }
 
+    fn reserve_frame(&self, w: &mut WalWriterState, size: usize) -> Result<(), StorageError> {
+        let end = w
+            .active_offset
+            .saturating_add(w.write_buf.len() as u64)
+            .saturating_add(size as u64);
+        if end > self.segment_size_bytes {
+            self.flush_locked(w)?;
+            if w.active_offset > 0 {
+                self.rotate_segment_locked(w)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_directory(&self) -> Result<(), StorageError> {
+        File::open(&self.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|source| StorageError::Io {
+                path: self.dir.clone(),
+                source,
+            })
+    }
+
     fn rotate_segment_locked(&self, w: &mut WalWriterState) -> Result<(), StorageError> {
         let next_id = w.active_segment_id.saturating_add(1).max(1);
         let path = segment_path(&self.dir, next_id);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&path)
             .map_err(|source| StorageError::Io {
                 path: path.clone(),
@@ -508,19 +581,12 @@ impl RegionWal {
             path: path.clone(),
             source,
         })?;
-        File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|source| StorageError::Io {
-                path: self.dir.clone(),
-                source,
-            })?;
+        self.sync_directory()?;
         w.segments.insert(
             next_id,
             SegmentMeta {
                 file: Arc::new(file),
                 path,
-                min_index: 0,
-                max_index: 0,
             },
         );
         w.active_segment_id = next_id;
@@ -528,19 +594,11 @@ impl RegionWal {
         Ok(())
     }
 
-    fn flush_locked(&self, w: &mut WalWriterState, sync_data: bool) -> Result<(), StorageError> {
+    fn flush_locked(&self, w: &mut WalWriterState) -> Result<(), StorageError> {
         if w.write_buf.is_empty() {
             return Ok(());
         }
-        if w.active_segment_id == 0 {
-            self.rotate_segment_locked(w)?;
-        }
-        let buf_len = u64::try_from(w.write_buf.len()).unwrap_or(u64::MAX);
-        if w.active_offset > 0 && w.active_offset.saturating_add(buf_len) > self.segment_size_bytes
-        {
-            self.rotate_segment_locked(w)?;
-        }
-
+        let buf_len = w.write_buf.len() as u64;
         let seg_id = w.active_segment_id;
         let Some(seg) = w.segments.get(&seg_id) else {
             return Err(StorageError::Integrity(
@@ -553,8 +611,17 @@ impl RegionWal {
         let bytes_u32 = u32::try_from(buf_len).unwrap_or(u32::MAX);
 
         let started = Instant::now();
-        let io_res = write_all_at(&file, &w.write_buf, base_offset)
-            .and_then(|()| if sync_data { file.sync_data() } else { Ok(()) });
+        let write =
+            || write_all_at(&file, &w.write_buf, base_offset).and_then(|()| file.sync_data());
+        #[cfg(test)]
+        let fault = self.next_io.lock().take();
+        #[cfg(test)]
+        let io_res = match fault {
+            Some(fault) => fault.write(&file, &w.write_buf, base_offset),
+            None => write(),
+        };
+        #[cfg(not(test))]
+        let io_res = write();
         let elapsed = started.elapsed();
         let _ = self
             .congestion
@@ -565,14 +632,6 @@ impl RegionWal {
         {
             let mut idx = self.index.write();
             for staged in w.staged_entries.drain(..) {
-                if let Some(seg_mut) = w.segments.get_mut(&seg_id) {
-                    if seg_mut.min_index == 0 || staged.index < seg_mut.min_index {
-                        seg_mut.min_index = staged.index;
-                    }
-                    if staged.index > seg_mut.max_index {
-                        seg_mut.max_index = staged.index;
-                    }
-                }
                 idx.entries.insert(
                     staged.index,
                     EntryLocation {
@@ -586,6 +645,7 @@ impl RegionWal {
             }
             if let Some(hs) = w.staged_hard_state.take() {
                 idx.hard_state = hs;
+                idx.hard_state_segment = Some(seg_id);
             }
         }
 
@@ -719,6 +779,7 @@ fn read_and_verify_entry(loc: &EntryLocation, dir: &Path) -> Result<WalLogEntry,
 #[derive(Clone, Copy)]
 enum Recovery {
     RepairTail,
+    Closed,
     #[cfg(feature = "server")]
     Verify {
         index: u64,
@@ -735,8 +796,7 @@ pub(crate) fn verify_checkpoint(
 ) -> Result<(), StorageError> {
     let mut segments = list_segment_ids(dir)?;
     segments.sort_unstable();
-    let mut entries = BTreeMap::new();
-    let mut state = WalHardState::default();
+    let mut wal = WalIndex::default();
     for id in segments {
         let path = segment_path(dir, id);
         let file = File::open(&path).map_err(|source| StorageError::Io {
@@ -747,18 +807,21 @@ pub(crate) fn verify_checkpoint(
             id,
             &Arc::new(file),
             &path,
-            &mut entries,
-            &mut state,
+            &mut wal,
             Recovery::Verify {
                 index,
                 check_command,
             },
         )?;
     }
+    let state = wal.hard_state;
     if index == 0
         || state.commit_index != index
         || state.term < term
-        || entries.get(&index).is_some_and(|entry| entry.term != term)
+        || wal
+            .entries
+            .get(&index)
+            .is_some_and(|entry| entry.term != term)
     {
         return Err(StorageError::Integrity(format!(
             "WAL commit {} does not match MVCC position {index} in term {term}",
@@ -772,40 +835,36 @@ fn recover_segment(
     seg_id: u64,
     file: &Arc<File>,
     path: &Path,
-    entries: &mut BTreeMap<u64, EntryLocation>,
-    hard_state: &mut WalHardState,
+    wal: &mut WalIndex,
     mode: Recovery,
-) -> Result<(u64, u64, u64), StorageError> {
+) -> Result<u64, StorageError> {
     let io_error = |source| StorageError::Io {
         path: path.to_owned(),
         source,
     };
-    let torn_tail = |offset| match mode {
-        Recovery::RepairTail => write_all_at(file, &[0u8; WAL_HEADER_LEN], offset)
-            .and_then(|()| file.sync_data())
-            .map_err(io_error),
-        #[cfg(feature = "server")]
-        Recovery::Verify { .. } => Err(StorageError::Integrity(format!(
-            "invalid WAL frame at {}:{offset}",
-            path.display()
-        ))),
-    };
     let file_len = file.metadata().map_err(io_error)?.len();
-
+    let torn_tail = |offset: u64, next: u64| {
+        let mut prefix = [0u8; 4];
+        if next.saturating_add(4) <= file_len {
+            read_exact_at(file, &mut prefix, next).map_err(io_error)?;
+        }
+        if !matches!(mode, Recovery::RepairTail) || prefix == WAL_MAGIC {
+            return Err(StorageError::Integrity(format!(
+                "invalid WAL frame at {}:{offset}",
+                path.display()
+            )));
+        }
+        file.set_len(offset)
+            .and_then(|()| file.set_len(file_len))
+            .and_then(|()| file.sync_data())
+            .map_err(io_error)
+    };
     let mut offset = 0u64;
-    let mut min_idx = 0u64;
-    let mut max_idx = 0u64;
     let mut hdr = [0u8; WAL_HEADER_LEN];
 
     while offset.saturating_add(WAL_HEADER_LEN as u64) <= file_len {
         read_exact_at(file, &mut hdr, offset).map_err(io_error)?;
-        // Pre-allocated unused tail begins with four zero bytes.
-        if hdr[..4] == [0, 0, 0, 0] {
-            break;
-        }
-        if hdr[..4] != WAL_MAGIC {
-            // Torn crash-tail header: stop at last clean frame boundary and zero out torn header.
-            torn_tail(offset)?;
+        if hdr == [0; WAL_HEADER_LEN] {
             break;
         }
         let expected_crc = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
@@ -815,8 +874,9 @@ fn recover_segment(
             hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
         ]);
         let total_len = (WAL_HEADER_LEN as u64).saturating_add(u64::from(payload_len));
-        if offset.saturating_add(total_len) > file_len {
-            torn_tail(offset)?;
+        let next = offset.saturating_add(total_len);
+        if hdr[..4] != WAL_MAGIC || next > file_len {
+            torn_tail(offset, next)?;
             break;
         }
         let mut payload = vec![0u8; payload_len as usize];
@@ -825,9 +885,7 @@ fn recover_segment(
         hasher.update(&hdr[8..]);
         hasher.update(&payload);
         if hasher.finalize() != expected_crc {
-            // Torn/partial crash-tail write: rewind to `offset` and zero the corrupt magic so
-            // subsequent writes append cleanly from `offset`.
-            torn_tail(offset)?;
+            torn_tail(offset, next)?;
             break;
         }
 
@@ -846,13 +904,7 @@ fn recover_segment(
                         continue;
                     }
                 }
-                if min_idx == 0 || decoded.index < min_idx {
-                    min_idx = decoded.index;
-                }
-                if decoded.index > max_idx {
-                    max_idx = decoded.index;
-                }
-                entries.insert(
+                wal.entries.insert(
                     decoded.index,
                     EntryLocation {
                         segment_id: seg_id,
@@ -864,10 +916,11 @@ fn recover_segment(
                 );
             }
             RECORD_HARD_STATE => {
-                *hard_state = postcard::from_bytes(&payload)?;
+                wal.hard_state = postcard::from_bytes(&payload)?;
+                wal.hard_state_segment = Some(seg_id);
             }
             RECORD_TRUNCATE_FROM => {
-                let _ = entries.split_off(&index_or_term);
+                let _ = wal.entries.split_off(&index_or_term);
             }
             _ => {
                 return Err(StorageError::Integrity(format!(
@@ -879,5 +932,129 @@ fn recover_segment(
         offset += total_len;
     }
 
-    Ok((offset, min_idx, max_idx))
+    Ok(offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(index: u64) -> WalLogEntry {
+        WalLogEntry {
+            index,
+            term: 3,
+            payload: vec![9; 2400],
+        }
+    }
+
+    fn state(commit_index: u64) -> WalHardState {
+        WalHardState {
+            term: 3,
+            voted_for: Some(7),
+            commit_index,
+        }
+    }
+
+    #[test]
+    fn wal_fault_does_not_publish_or_retry_an_uncertain_tail() {
+        for fault in [IoFault::Write, IoFault::Short(19), IoFault::Sync] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || RegionWal::open(dir.path(), 4096, Arc::default()).unwrap();
+            let wal = open();
+            wal.append_and_sync(&[entry(1)], Some(state(1))).unwrap();
+            let uncertain = matches!(fault, IoFault::Sync);
+            *wal.next_io.lock() = Some(fault);
+            assert!(wal.append_and_sync(&[entry(2)], Some(state(2))).is_err());
+            assert_eq!(wal.last_index_and_term(), (1, 3));
+            assert_eq!(wal.hard_state(), state(1));
+            assert!(wal.flush_and_sync().is_err());
+            assert!(wal.append_and_sync(&[entry(3)], None).is_err());
+            assert_eq!(wal.hard_state(), state(1));
+            drop(wal);
+            let recovered = open();
+            assert_eq!(recovered.read_entry(1).unwrap(), Some(entry(1)));
+            if uncertain {
+                assert!(matches!(recovered.hard_state().commit_index, 1 | 2));
+            } else {
+                assert_eq!(recovered.hard_state(), state(1));
+            }
+            assert!(recovered.read_entry(3).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn wal_fault_delayed_sync_never_exposes_unflushed_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = RegionWal::open(dir.path(), 4096, Arc::default()).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        *wal.next_io.lock() = Some(IoFault::Pause(barrier.clone()));
+        let (tip, progress) = std::thread::scope(|scope| {
+            scope.spawn(|| wal.append_and_sync(&[entry(1)], Some(state(1))).unwrap());
+            barrier.wait();
+            let tip = wal.last_index_and_term();
+            let progress = wal.hard_state();
+            barrier.wait();
+            (tip, progress)
+        });
+        assert_eq!(tip, (0, 0));
+        assert_eq!(progress, WalHardState::default());
+        assert_eq!(wal.hard_state(), state(1));
+    }
+
+    #[test]
+    fn wal_fault_rejects_corruption_before_a_complete_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || RegionWal::open(dir.path(), 4096, Arc::default());
+        let wal = open().unwrap();
+        wal.append_and_sync(&[entry(1)], Some(state(1))).unwrap();
+        drop(wal);
+        let file = OpenOptions::new()
+            .write(true)
+            .open(segment_path(dir.path(), 1))
+            .unwrap();
+        file.write_all_at(&[0xAA; 4], 4).unwrap();
+        assert!(matches!(open(), Err(StorageError::Integrity(_))));
+    }
+
+    #[test]
+    fn wal_fault_rejects_damaged_closed_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || RegionWal::open(dir.path(), 4096, Arc::default());
+        let wal = open().unwrap();
+        wal.append_and_sync(&[entry(1), entry(2)], Some(state(2)))
+            .unwrap();
+        drop(wal);
+        let file = OpenOptions::new()
+            .write(true)
+            .open(segment_path(dir.path(), 1))
+            .unwrap();
+        file.write_all_at(&[0xAA; 4], 4).unwrap();
+        assert!(matches!(open(), Err(StorageError::Integrity(_))));
+    }
+
+    #[test]
+    fn wal_fault_rotation_retains_vote_across_purge_and_protects_committed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || RegionWal::open(dir.path(), 4096, Arc::default()).unwrap();
+        let wal = open();
+        wal.append_and_sync(&[entry(1)], Some(state(1))).unwrap();
+        wal.append_and_sync(&[entry(2)], None).unwrap();
+        wal.purge_segments_up_to(1).unwrap();
+        drop(wal);
+        let wal = open();
+        assert_eq!(wal.hard_state(), state(1));
+        assert!(wal.truncate_from(1).is_err());
+        assert!(
+            wal.append_and_sync(
+                &[],
+                Some(WalHardState {
+                    voted_for: Some(9),
+                    ..state(1)
+                })
+            )
+            .is_err()
+        );
+        assert!(wal.append_and_sync(&[], Some(state(0))).is_err());
+        assert_eq!(wal.hard_state(), state(1));
+    }
 }
