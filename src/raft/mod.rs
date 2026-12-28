@@ -317,6 +317,23 @@ mod tests {
             commit_index: 1,
         })
         .await;
+        assert_eq!(node.maintenance_status().raft_applied_index, 0);
+        assert_eq!(wal.hard_state().commit_index, 0);
+        let response = node
+            .handle_peer_rpc(PeerRpcRequest::AppendEntries(AppendEntriesReq {
+                term: 2,
+                leader_id: 2,
+                leader_client_urls: Vec::new(),
+                prev_log_index: 1,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: 1,
+            }))
+            .await;
+        assert!(matches!(
+            response,
+            PeerRpcResponse::AppendEntries(AppendEntriesResp { success: true, .. })
+        ));
         node.shutdown().await.unwrap();
         assert_eq!(wal.hard_state().commit_index, 1);
         assert_eq!(mvcc.applied_position(), (1, 1));
