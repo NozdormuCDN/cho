@@ -1,12 +1,12 @@
 use super::{
     AppendEntriesReq, AppendEntriesResp, IncomingSnapshot, Instant, MvccSnapshotData,
-    PeerRpcResponse, RaftCore, RaftNode, RaftRole, SnapshotChunkReq, SnapshotChunkResp, VoteReq,
-    VoteResp, WalHardState, WalLogEntry,
+    PeerRpcResponse, RaftNode, RaftRole, SnapshotChunkReq, SnapshotChunkResp, VoteReq, VoteResp,
+    WalHardState, WalLogEntry,
 };
 
 impl RaftNode {
     pub(super) fn on_vote_req(&self, req: VoteReq) -> VoteResp {
-        let mut core = self.core.lock();
+        let mut core = self.writer();
         let deny = VoteResp {
             term: core.current_term,
             vote_granted: false,
@@ -52,7 +52,12 @@ impl RaftNode {
         }
     }
 
-    fn accept_leader(&self, core: &mut RaftCore, term: u64, id: u64) -> bool {
+    fn accept_leader(
+        &self,
+        core: &mut super::persistence::RaftWrite<'_>,
+        term: u64,
+        id: u64,
+    ) -> bool {
         if term < core.current_term || *self.shutdown_tx.borrow() {
             return false;
         }
@@ -75,7 +80,7 @@ impl RaftNode {
     }
 
     pub(super) fn on_append_entries(&self, req: &AppendEntriesReq) -> AppendEntriesResp {
-        let mut core = self.core.lock();
+        let mut core = self.writer();
         let accepted = self.accept_leader(&mut core, req.term, req.leader_id);
         let mut rejection = AppendEntriesResp {
             term: core.current_term,
@@ -168,7 +173,7 @@ impl RaftNode {
         read_seq: u64,
         _leader_commit: u64,
     ) -> PeerRpcResponse {
-        let mut core = self.core.lock();
+        let mut core = self.writer();
         let ok = self.accept_leader(&mut core, term, leader_id);
         PeerRpcResponse::ReadQuorumAck {
             term: core.current_term,
@@ -180,7 +185,7 @@ impl RaftNode {
 
     pub(super) fn on_install_snapshot_chunk(&self, req: &SnapshotChunkReq) -> SnapshotChunkResp {
         let _apply = self.apply_gate.lock();
-        let mut core = self.core.lock();
+        let mut core = self.writer();
         let leader = self.accept_leader(&mut core, req.term, req.leader_id);
         let rejected = SnapshotChunkResp {
             term: core.current_term,

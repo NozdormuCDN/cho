@@ -1,8 +1,9 @@
 use super::{
-    AppliedOutcome, ChoWireError, Duration, MAX_GROUP_COMMIT_BATCH, QueuedProposal, RaftCommand,
-    RaftNode, RaftRole, WalLogEntry, oneshot,
+    AppliedOutcome, Arc, ChoWireError, MAX_GROUP_COMMIT_BATCH, QueuedProposal, RaftCommand,
+    RaftNode, RaftRole, WalLogEntry, oneshot, watch,
 };
 use crate::proto::TxnRequest;
+use crate::proto::fast_rpc::DEFAULT_MAX_FAST_FRAME_BYTES;
 
 impl RaftNode {
     /// Appends `cmd` to the Leader's WAL using true concurrent group-commit coalescing (up to
@@ -54,30 +55,57 @@ impl RaftNode {
         }
         let payload =
             postcard::to_stdvec(&cmd).map_err(|err| ChoWireError::Internal(err.to_string()))?;
+        if payload.len() > DEFAULT_MAX_FAST_FRAME_BYTES {
+            return Err(ChoWireError::InvalidArgument(
+                "Raft proposal exceeds the frame limit".to_owned(),
+            ));
+        }
         let (tx, rx) = oneshot::channel();
         {
             let mut queue = self.proposal_queue.lock();
-            if *self.shutdown_tx.borrow() {
-                return Err(ChoWireError::Unavailable("node stopping".to_owned()));
+            self.ensure_running()?;
+            let bytes = queue.bytes.saturating_add(payload.len());
+            if queue.items.len() >= MAX_GROUP_COMMIT_BATCH || bytes > DEFAULT_MAX_FAST_FRAME_BYTES {
+                return Err(ChoWireError::Unavailable("proposal queue full".to_owned()));
             }
-            queue.push_back(QueuedProposal { term, payload, tx });
+            queue.bytes = bytes;
+            queue.items.push(QueuedProposal { term, payload, tx });
         }
-        {
-            let _guard = self.proposal_flush_lock.lock().await;
-            if !self.proposal_queue.lock().is_empty() {
-                let delay = self.congestion.group_commit_delay();
-                if delay > Duration::ZERO {
-                    tokio::time::sleep(delay).await;
-                }
-                let batch = {
-                    let mut queue = self.proposal_queue.lock();
-                    let take = queue.len().min(MAX_GROUP_COMMIT_BATCH);
-                    queue.drain(..take).collect()
-                };
-                self.flush_proposals(batch, None);
-            }
-        }
+        self.proposal_notify.notify_one();
         self.await_outcome(rx).await
+    }
+
+    pub(super) async fn run_proposal_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                () = self.proposal_notify.notified() => {}
+            }
+            let guard = self.proposal_flush_lock.lock().await;
+            let depth = self.proposal_queue.lock().items.len();
+            if depth == 0 {
+                continue;
+            }
+            if depth == 1 && self.congestion.active_writes() > 1 {
+                let delay = self.congestion.group_commit_delay();
+                if delay.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    let _ = tokio::time::timeout(delay, self.proposal_notify.notified()).await;
+                }
+            }
+            let node = Arc::clone(&self);
+            let result = tokio::task::spawn_blocking(move || {
+                let batch = std::mem::take(&mut *node.proposal_queue.lock());
+                node.flush_proposals(batch.items, None);
+            })
+            .await;
+            drop(guard);
+            if let Err(error) = result {
+                self.halt(&mut self.core.lock(), error);
+                break;
+            }
+        }
     }
 
     pub(super) async fn propose_lease_end(
@@ -161,13 +189,16 @@ impl RaftNode {
     }
 
     fn flush_proposals(&self, batch: Vec<QueuedProposal>, base: Option<u64>) {
-        let mut core = self.core.lock();
+        let mut core = self.writer();
         let (tip, _) = self.wal.last_index_and_term();
         let single = core.voters.len() == 1 && core.voters.contains_key(&self.cfg.node_id);
         let term = core.current_term;
         let mut entries = Vec::with_capacity(batch.len());
         let mut last = tip;
         for proposal in batch {
+            if proposal.tx.is_closed() && base.is_none() {
+                continue;
+            }
             if *self.shutdown_tx.borrow()
                 || core.role != RaftRole::Leader
                 || proposal.term != term

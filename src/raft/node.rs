@@ -11,9 +11,11 @@ mod persistence;
 #[cfg(test)]
 mod persistence_tests;
 mod proposal;
+#[cfg(test)]
+mod proposal_tests;
 mod replication;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,6 +147,12 @@ struct QueuedProposal {
     tx: oneshot::Sender<Result<AppliedOutcome, ChoWireError>>,
 }
 
+#[derive(Default)]
+struct ProposalQueue {
+    items: Vec<QueuedProposal>,
+    bytes: usize,
+}
+
 const MAX_GROUP_COMMIT_BATCH: usize = 512;
 const PIPELINE_BATCH_MAX_ENTRIES: usize = 256;
 const PIPELINE_BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -159,7 +167,9 @@ pub struct RaftNode {
     peer_client: Arc<PeerClient>,
     core: Mutex<RaftCore>,
     apply_gate: Mutex<()>,
-    proposal_queue: Mutex<VecDeque<QueuedProposal>>,
+    write_order: Mutex<()>,
+    proposal_queue: Mutex<ProposalQueue>,
+    proposal_notify: Notify,
     proposal_flush_lock: tokio::sync::Mutex<()>,
     replicating_peers: Mutex<HashSet<u64>>,
     election_lock: tokio::sync::Mutex<()>,
@@ -337,7 +347,9 @@ impl RaftNode {
             peer_client,
             core: Mutex::new(core),
             apply_gate: Mutex::new(()),
-            proposal_queue: Mutex::new(VecDeque::new()),
+            write_order: Mutex::new(()),
+            proposal_queue: Mutex::default(),
+            proposal_notify: Notify::new(),
             proposal_flush_lock: tokio::sync::Mutex::new(()),
             replicating_peers: Mutex::new(HashSet::new()),
             election_lock: tokio::sync::Mutex::new(()),
@@ -367,6 +379,7 @@ impl RaftNode {
             shutdown_rx.clone(),
         )?;
 
+        let proposer = tokio::spawn(Arc::clone(&node).run_proposal_loop(shutdown_rx.clone()));
         let applier_task = tokio::spawn(Arc::clone(&node).run_applier_loop(shutdown_rx.clone()));
         let ticker_task = tokio::spawn(Arc::clone(&node).run_ticker_loop(shutdown_rx.clone()));
         let repl_task = tokio::spawn(Arc::clone(&node).run_replication_loop(shutdown_rx.clone()));
@@ -374,6 +387,7 @@ impl RaftNode {
 
         *node.bg_tasks.lock() = vec![
             peer_srv_task,
+            proposer,
             applier_task,
             ticker_task,
             repl_task,
@@ -493,6 +507,15 @@ impl RaftNode {
             .min(Duration::from_secs(10))
     }
 
+    async fn admit_write(&self) -> Result<crate::storage::WriteAdmissionPermit, ChoWireError> {
+        tokio::time::timeout(
+            self.commit_timeout(),
+            self.congestion.acquire_write_permit(),
+        )
+        .await
+        .map_err(|_| ChoWireError::Unavailable("write admission timeout".to_owned()))
+    }
+
     fn commit_timeout(&self) -> Duration {
         let max_rtt = {
             let c = self.core.lock();
@@ -562,7 +585,7 @@ impl RaftNode {
     }
 
     fn try_fast_boot_single_node(&self) -> Result<(), RaftError> {
-        let mut core = self.core.lock();
+        let mut core = self.writer();
         let id = self.cfg.node_id;
         if core.voters.len() != 1 || !core.voters.contains_key(&id) || !core.learners.is_empty() {
             return Ok(());
@@ -630,7 +653,7 @@ impl RaftNode {
                         .forward_or_redirect(ChoFastRequest::Put(p), forward_if_follower)
                         .await;
                 }
-                let _permit = self.congestion.acquire_write_permit().await;
+                let _permit = self.admit_write().await?;
                 match self.propose_command(RaftCommand::Put(p)).await? {
                     AppliedOutcome::Put(resp) => Ok(ChoFastResponse::Put(resp)),
                     _ => Err(ChoWireError::Internal("unexpected Put outcome".to_owned())),
@@ -642,7 +665,7 @@ impl RaftNode {
                         .forward_or_redirect(ChoFastRequest::DeleteRange(d), forward_if_follower)
                         .await;
                 }
-                let _permit = self.congestion.acquire_write_permit().await;
+                let _permit = self.admit_write().await?;
                 match self.propose_command(RaftCommand::DeleteRange(d)).await? {
                     AppliedOutcome::DeleteRange(resp) => Ok(ChoFastResponse::DeleteRange(resp)),
                     _ => Err(ChoWireError::Internal(
@@ -656,7 +679,7 @@ impl RaftNode {
                         .forward_or_redirect(ChoFastRequest::Txn(t), forward_if_follower)
                         .await;
                 }
-                let _permit = self.congestion.acquire_write_permit().await;
+                let _permit = self.admit_write().await?;
                 match self.propose_command(RaftCommand::Txn(t)).await? {
                     AppliedOutcome::Txn(resp) => Ok(ChoFastResponse::Txn(resp)),
                     _ => Err(ChoWireError::Internal("unexpected Txn outcome".to_owned())),
@@ -1326,7 +1349,7 @@ impl RaftNode {
             }
             RaftCommand::AddMember(member) => {
                 let members = {
-                    let mut c = self.core.lock();
+                    let mut c = self.writer();
                     if member.is_learner {
                         c.voters.remove(&member.id);
                         c.learners.insert(member.id, member.clone());
@@ -1355,7 +1378,7 @@ impl RaftNode {
             }
             RaftCommand::PromoteMember { id } => {
                 let members = {
-                    let mut c = self.core.lock();
+                    let mut c = self.writer();
                     if let Some(mut m) = c.learners.remove(&id) {
                         m.is_learner = false;
                         c.voters.insert(id, m);
@@ -1382,7 +1405,7 @@ impl RaftNode {
             }
             RaftCommand::RemoveMember { id } => {
                 let members = {
-                    let mut c = self.core.lock();
+                    let mut c = self.writer();
                     c.voters.remove(&id);
                     c.learners.remove(&id);
                     c.next_index.remove(&id);
@@ -1418,7 +1441,8 @@ impl RaftNode {
                 }
                 _ = interval.tick() => {
                     let should_elect = {
-                        let c = self.core.lock();
+                        let mut c = self.core.lock();
+                        c.waiters.retain(|_, tx| !tx.is_closed());
                         c.role != RaftRole::Leader
                             && c.role != RaftRole::Learner
                             && c.voters.contains_key(&self.cfg.node_id)
@@ -1447,7 +1471,7 @@ impl RaftNode {
 
         // Phase 1: PreVote (does NOT increment `current_term` on disk!).
         let (pre_term, peers, quorum) = {
-            let mut c = self.core.lock();
+            let mut c = self.writer();
             if c.role == RaftRole::Leader
                 || c.role == RaftRole::Learner
                 || !c.voters.contains_key(&self.cfg.node_id)
@@ -1502,7 +1526,7 @@ impl RaftNode {
                 }
             }
             if pre_votes < quorum {
-                let mut c = self.core.lock();
+                let mut c = self.writer();
                 if c.role == RaftRole::PreCandidate {
                     c.role = RaftRole::Follower;
                 }
@@ -1513,7 +1537,7 @@ impl RaftNode {
         // Phase 2: Real Vote (increments `current_term` and persists `WalHardState`).
         let real_term = pre_term;
         {
-            let mut c = self.core.lock();
+            let mut c = self.writer();
             if c.role != RaftRole::PreCandidate
                 || c.current_term >= pre_term
                 || !c.same_voters(self.cfg.node_id, &peers)
@@ -1576,7 +1600,7 @@ impl RaftNode {
     }
 
     fn become_leader(&self, term: u64, peers: &[(u64, Vec<String>)]) {
-        let mut c = self.core.lock();
+        let mut c = self.writer();
         if c.role != RaftRole::Candidate
             || c.current_term != term
             || !c.same_voters(self.cfg.node_id, peers)

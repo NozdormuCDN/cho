@@ -394,7 +394,7 @@ impl RaftNode {
     }
 
     pub(super) fn advance_leader_commit_index(&self) {
-        let mut core = self.core.lock();
+        let mut core = self.writer();
         if core.role != RaftRole::Leader || !core.voters.contains_key(&self.cfg.node_id) {
             return;
         }

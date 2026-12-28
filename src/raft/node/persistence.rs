@@ -1,5 +1,27 @@
 use super::{ChoWireError, Ordering, RaftCore, RaftNode, RaftRole, WalHardState, WalLogEntry};
 
+use parking_lot::MutexGuard;
+use std::ops::{Deref, DerefMut};
+
+pub(super) struct RaftWrite<'a> {
+    core: MutexGuard<'a, RaftCore>,
+    _order: MutexGuard<'a, ()>,
+}
+
+impl Deref for RaftWrite<'_> {
+    type Target = RaftCore;
+
+    fn deref(&self) -> &RaftCore {
+        &self.core
+    }
+}
+
+impl DerefMut for RaftWrite<'_> {
+    fn deref_mut(&mut self) -> &mut RaftCore {
+        &mut self.core
+    }
+}
+
 impl RaftCore {
     pub(super) fn hard_state(&self) -> WalHardState {
         WalHardState {
@@ -23,8 +45,16 @@ impl RaftCore {
 }
 
 impl RaftNode {
+    pub(super) fn writer(&self) -> RaftWrite<'_> {
+        let order = self.write_order.lock();
+        RaftWrite {
+            core: self.core.lock(),
+            _order: order,
+        }
+    }
+
     pub(crate) fn request_stop(&self) {
-        let mut core = self.core.lock();
+        let mut core = self.writer();
         self.stop(
             &mut core,
             &ChoWireError::Unavailable("node stopping".to_owned()),
@@ -41,7 +71,7 @@ impl RaftNode {
         self.shutdown_tx.send_replace(true);
         core.fail_all_waiters(error);
         core.follow();
-        for proposal in self.proposal_queue.lock().drain(..) {
+        for proposal in std::mem::take(&mut *self.proposal_queue.lock()).items {
             let _ = proposal.tx.send(Err(error.clone()));
         }
         self.watch_hub.close_all();
@@ -49,19 +79,26 @@ impl RaftNode {
 
     pub(super) fn persist(
         &self,
-        core: &mut RaftCore,
+        core: &mut RaftWrite<'_>,
         entries: &[WalLogEntry],
         next: WalHardState,
     ) -> bool {
         if *self.shutdown_tx.borrow() {
             return false;
         }
-        let state = (next != core.hard_state()).then_some(next);
-        if (state.is_some() || !entries.is_empty())
-            && let Err(error) = self.wal.append_and_sync(entries, state)
-        {
-            self.halt(core, error);
-            return false;
+        let prior = core.hard_state();
+        let state = (next != prior).then_some(next);
+        if state.is_some() || !entries.is_empty() {
+            let durable =
+                MutexGuard::unlocked(&mut core.core, || self.wal.append_and_sync(entries, state));
+            if let Err(error) = durable {
+                self.halt(core, error);
+                return false;
+            }
+            if *self.shutdown_tx.borrow() {
+                return false;
+            }
+            debug_assert_eq!(prior, core.hard_state());
         }
         if next.term > core.current_term {
             core.follow();
@@ -77,7 +114,7 @@ impl RaftNode {
     }
 
     pub(super) fn step_down_if_higher_term(&self, higher_term: u64) {
-        let mut core = self.core.lock();
+        let mut core = self.writer();
         if higher_term > core.current_term {
             let next = WalHardState {
                 term: higher_term,
