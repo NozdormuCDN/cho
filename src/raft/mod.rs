@@ -62,6 +62,13 @@ mod tests {
     }
 
     pub(super) fn single_node(dir: &tempfile::TempDir) -> Arc<RaftNode> {
+        single_node_with_tls(dir, &test_tls_material())
+    }
+
+    pub(super) fn single_node_with_tls(
+        dir: &tempfile::TempDir,
+        tls: &RaftTlsMaterial,
+    ) -> Arc<RaftNode> {
         let congestion = Arc::new(ChoCongestionController::default());
         let wal =
             Arc::new(RegionWal::open(dir.path().join("wal"), 4096, congestion.clone()).unwrap());
@@ -80,7 +87,7 @@ mod tests {
             wal,
             db,
             congestion,
-            &test_tls_material(),
+            tls,
             bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
         )
         .unwrap()

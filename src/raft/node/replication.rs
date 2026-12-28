@@ -75,6 +75,17 @@ impl RaftNode {
                         .replicate_peer_pipelined(peer_id, peer_urls, term)
                         .await;
                     node_c.replicating_peers.lock().remove(&peer_id);
+                    let tip = node_c.wal.last_index_and_term().0;
+                    if tip > last_wal_idx
+                        && node_c
+                            .core
+                            .lock()
+                            .next_index
+                            .get(&peer_id)
+                            .is_some_and(|&next| next <= tip)
+                    {
+                        node_c.replicate_notify.notify_one();
+                    }
                 });
             } else {
                 // Lightweight empty heartbeat / commit_index advance on an independent QUIC stream.
@@ -119,7 +130,7 @@ impl RaftNode {
         }
         let need_followup = self.apply_append_entries_response(peer_id, prev_idx, term, resp);
         if need_followup {
-            self.replicate_notify.notify_waiters();
+            self.replicate_notify.notify_one();
         }
     }
 
@@ -227,40 +238,28 @@ impl RaftNode {
 
             let write_fut = async move {
                 for frame in outbound {
-                    if send.write_all(&frame).await.is_err() {
-                        return false;
-                    }
+                    send.write_all(&frame).await.map_err(|_| ())?;
                 }
-                let _ = send.finish();
-                true
+                send.finish().map_err(|_| ())
             };
-
             let read_fut = async {
                 let mut decoder = FastFrameDecoder::new(DEFAULT_MAX_FAST_FRAME_BYTES);
                 let mut buf = vec![0u8; 32 * 1024];
                 let mut received = Vec::with_capacity(prev_indices.len());
                 while received.len() < prev_indices.len() {
-                    match tokio::time::timeout(resp_timeout, recv.read(&mut buf)).await {
-                        Ok(Ok(Some(n))) => {
-                            decoder.push_chunk(&buf[..n]);
-                            while let Ok(Some(resp)) = decoder.next_frame::<PeerRpcResponse>() {
-                                received.push(resp);
-                                if received.len() >= prev_indices.len() {
-                                    break;
-                                }
-                            }
-                        }
-                        _ => return Err(()),
+                    let n = recv.read(&mut buf).await.map_err(|_| ())?.ok_or(())?;
+                    decoder.push_chunk(&buf[..n]);
+                    while let Some(response) =
+                        decoder.next_frame::<PeerRpcResponse>().map_err(|_| ())?
+                    {
+                        received.push(response);
                     }
                 }
                 Ok(received)
             };
-
-            let (write_ok, read_res) = tokio::join!(write_fut, read_fut);
-            let Ok(responses) = read_res else {
-                if !write_ok {
-                    self.peer_client.evict_peer(&active_url);
-                }
+            let exchange = async { tokio::try_join!(write_fut, read_fut) };
+            let Ok(Ok(((), responses))) = tokio::time::timeout(resp_timeout, exchange).await else {
+                self.peer_client.evict_peer(&active_url);
                 return;
             };
 
@@ -412,5 +411,53 @@ impl RaftNode {
                 self.replicate_notify.notify_one();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::{
+        RaftCommand, build_quic_mtls_server_config,
+        tests::{single_node_with_tls, test_tls_material},
+    };
+    use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
+
+    #[tokio::test]
+    async fn replication_timeout_evicts_a_peer_that_accepted_the_stream_without_replying() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls = test_tls_material();
+        let node = single_node_with_tls(&dir, &tls);
+        node.propose_command(RaftCommand::Noop).await.unwrap();
+        let config =
+            QuicServerConfig::try_from(build_quic_mtls_server_config(&tls).unwrap()).unwrap();
+        let endpoint = Endpoint::server(
+            ServerConfig::with_crypto(Arc::new(config)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let urls = vec![format!("quic://{}", endpoint.local_addr().unwrap())];
+        let stalled = async {
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let (reply, mut read) = connection.accept_bi().await.unwrap();
+            let body = read.read_to_end(4096).await.unwrap();
+            assert!(matches!(
+                crate::proto::fast_rpc::decode_fast_frame::<PeerRpcRequest>(
+                    &body,
+                    DEFAULT_MAX_FAST_FRAME_BYTES
+                ),
+                Ok(PeerRpcRequest::AppendEntries(_))
+            ));
+            (connection, reply)
+        };
+        let replication = node.replicate_peer_pipelined(2, urls.clone(), node.current_term());
+        let ((), held) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(replication, stalled)
+        })
+        .await
+        .unwrap();
+        assert!(node.peer_rtt(&urls).is_none());
+        drop(held);
+        node.shutdown().await.unwrap();
     }
 }
