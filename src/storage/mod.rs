@@ -76,7 +76,9 @@ mod tests {
             assert!(wal.segment_count() >= 2);
 
             // Whole-segment unlink after snapshot at index 18.
-            let unlinked = wal.purge_segments_up_to(18).unwrap();
+            let unlinked = wal
+                .purge_through(wal::LogId::new_term_index(2, 17))
+                .unwrap();
             assert!(unlinked >= 1);
             assert!(wal.read_entry(5).unwrap().is_none());
             assert_eq!(wal.read_entry(25).unwrap().unwrap().index, 25);
@@ -127,6 +129,7 @@ mod tests {
         let wal2 = RegionWal::open(&wal_dir, 8 * 1024, Arc::clone(&cong)).unwrap();
         assert_eq!(wal2.last_index_and_term(), (30, 2));
         assert_eq!(wal2.hard_state().commit_index(), 30);
+        assert_eq!(wal2.compacted_floor(), (18, 2));
         assert!(wal2.read_entry(31).unwrap().is_none());
 
         wal2.append_and_sync(

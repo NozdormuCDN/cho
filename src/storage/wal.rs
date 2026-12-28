@@ -89,6 +89,11 @@ impl WalHardState {
             .map_or((0, 0), |log| (log.index + 1, log.leader_id.term))
     }
 
+    fn compacted_floor(self) -> (u64, u64) {
+        self.purged
+            .map_or((0, 0), |log| (log.index + 1, log.leader_id.term))
+    }
+
     pub(crate) fn commit_index(self) -> u64 {
         self.committed.map_or(0, |id| id.index + 1)
     }
@@ -122,11 +127,8 @@ struct SegmentMeta {
 
 #[derive(Debug, Default)]
 struct WalIndex {
-    hard_state_segment: Option<u64>,
     entries: BTreeMap<u64, EntryLocation>,
     hard_state: WalHardState,
-    compacted_index: u64,
-    compacted_term: u64,
 }
 
 impl WalIndex {
@@ -139,10 +141,9 @@ impl WalIndex {
         {
             return Err(StorageError::Integrity("invalid WAL position".to_owned()));
         }
-        if let Some(log) = state.purged {
-            self.advance_floor(log.index + 1, log.leader_id.term);
-        }
-        let mut last = (self.compacted_index, self.compacted_term);
+        self.discard_purged();
+        let floor = state.compacted_floor();
+        let mut last = floor;
         for (&index, entry) in &self.entries {
             if last.0.checked_add(1) != Some(index) || entry.term < last.1 {
                 return Err(StorageError::Integrity(
@@ -152,8 +153,8 @@ impl WalIndex {
             last = (index, entry.term);
         }
         let (index, term) = state.durable_position();
-        let stored_term = if index == self.compacted_index {
-            Some(self.compacted_term)
+        let stored_term = if index == floor.0 {
+            Some(floor.1)
         } else {
             self.entries.get(&index).map(|entry| entry.term)
         };
@@ -165,11 +166,9 @@ impl WalIndex {
         Ok(())
     }
 
-    fn advance_floor(&mut self, index: u64, term: u64) {
-        if index >= self.compacted_index {
-            self.compacted_index = index;
-            self.compacted_term = term;
-            self.entries = self.entries.split_off(&index.saturating_add(1));
+    fn discard_purged(&mut self) {
+        if let Some(log) = self.hard_state.purged {
+            self.entries = self.entries.split_off(&log.index.saturating_add(2));
         }
     }
 }
@@ -310,18 +309,10 @@ impl RegionWal {
         self.index.read().entries.first_key_value().map(|(i, _)| *i)
     }
 
-    /// Sets the compacted snapshot floor `(index, term)` for log queries after snapshot install.
-    pub fn set_compacted_floor(&self, compacted_index: u64, compacted_term: u64) {
-        self.index
-            .write()
-            .advance_floor(compacted_index, compacted_term);
-    }
-
     /// Returns `(compacted_index, compacted_term)`.
     #[must_use]
     pub fn compacted_floor(&self) -> (u64, u64) {
-        let idx = self.index.read();
-        (idx.compacted_index, idx.compacted_term)
+        self.hard_state().compacted_floor()
     }
 
     /// Returns `(last_log_index, last_log_term)` across WAL entries and the compacted floor.
@@ -331,7 +322,7 @@ impl RegionWal {
         if let Some((&last_i, loc)) = idx.entries.iter().next_back() {
             (last_i, loc.term)
         } else {
-            (idx.compacted_index, idx.compacted_term)
+            idx.hard_state.compacted_floor()
         }
     }
 
@@ -342,8 +333,9 @@ impl RegionWal {
             return Some(0);
         }
         let idx = self.index.read();
-        if log_index == idx.compacted_index {
-            return Some(idx.compacted_term);
+        let floor = idx.hard_state.compacted_floor();
+        if log_index == floor.0 {
+            return Some(floor.1);
         }
         idx.entries.get(&log_index).map(|loc| loc.term)
     }
@@ -389,8 +381,9 @@ impl RegionWal {
         if let Some(next) = hard_state {
             let prev = w.staged_hard_state.unwrap_or_else(|| self.hard_state());
             let advances = |before: Option<LogId>, after: Option<LogId>| {
-                before == after
-                    || (after > before && after.map(|id| id.index) > before.map(|id| id.index))
+                after.is_none_or(|id| id.index < u64::MAX)
+                    && (before == after
+                        || (after > before && after.map(|id| id.index) > before.map(|id| id.index)))
             };
             if !matches!(
                 next.vote.partial_cmp(&prev.vote),
@@ -547,34 +540,23 @@ impl RegionWal {
         Ok(out)
     }
 
-    #[doc = "Reclaims the closed segment prefix preceding retained entries and the latest hard state."]
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] if unlinking an obsolete segment file fails.
-    pub fn purge_segments_up_to(&self, compacted_log_index: u64) -> Result<usize, StorageError> {
+    #[doc = "Persists `OpenRaft`'s snapshot boundary before reclaiming closed segments."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects regressing boundaries and reports failed sync or unlink operations."]
+    pub fn purge_through(&self, log: LogId) -> Result<usize, StorageError> {
         self.with_writer(|w| {
+            let mut state = w.staged_hard_state.unwrap_or_else(|| self.hard_state());
+            state.purged = Some(log);
+            self.stage_locked(w, &[], Some(state))?;
             self.flush_locked(w)?;
-            let retain_from = {
-                let mut idx = self.index.write();
-                if compacted_log_index > idx.compacted_index {
-                    let term = idx
-                        .entries
-                        .get(&compacted_log_index)
-                        .ok_or_else(|| {
-                            StorageError::InvalidArgument("missing WAL purge boundary".to_owned())
-                        })?
-                        .term;
-                    idx.advance_floor(compacted_log_index, term);
-                }
-                let state = idx.hard_state_segment.unwrap_or(w.active_segment_id);
-                idx.entries
-                    .values()
-                    .map(|loc| loc.segment_id)
-                    .min()
-                    .unwrap_or(w.active_segment_id)
-                    .min(state)
-            };
+            let retain_from = self
+                .index
+                .read()
+                .entries
+                .values()
+                .map(|loc| loc.segment_id)
+                .min()
+                .unwrap_or(w.active_segment_id);
             let mut unlinked = 0;
             while let Some(first) = w.segments.first_entry() {
                 if *first.key() >= retain_from {
@@ -716,8 +698,11 @@ impl RegionWal {
                 );
             }
             if let Some(hs) = w.staged_hard_state.take() {
+                let advanced = idx.hard_state.purged != hs.purged;
                 idx.hard_state = hs;
-                idx.hard_state_segment = Some(seg_id);
+                if advanced {
+                    idx.discard_purged();
+                }
             }
         }
 
@@ -935,8 +920,14 @@ fn recover_segment(
         ]);
         let total_len = (WAL_HEADER_LEN as u64).saturating_add(u64::from(payload_len));
         let next = offset.saturating_add(total_len);
-        if hdr.starts_with(b"CHOW") {
-            return Err(StorageError::Integrity("epoch-one WAL".to_owned()));
+        if hdr[..4] != WAL_MAGIC {
+            let written = hdr.iter().position(|byte| *byte == 0).unwrap_or(hdr.len());
+            if written >= 4
+                || hdr[..written] != WAL_MAGIC[..written]
+                || hdr[written..].iter().any(|&b| b != 0)
+            {
+                return Err(StorageError::Integrity("unsupported WAL epoch".to_owned()));
+            }
         }
         if hdr[..4] != WAL_MAGIC || next > file_len {
             torn_tail(offset, next)?;
@@ -975,7 +966,6 @@ fn recover_segment(
             }
             RECORD_HARD_STATE => {
                 wal.hard_state = postcard::from_bytes(&payload)?;
-                wal.hard_state_segment = Some(seg_id);
             }
             RECORD_TRUNCATE_FROM => {
                 let _ = wal.entries.split_off(&index_or_term);
@@ -1012,6 +1002,23 @@ mod tests {
                 .checked_sub(1)
                 .map(|i| LogId::new_term_index(3, i)),
             purged: None,
+        }
+    }
+
+    #[test]
+    fn wal_epoch_mismatch_on_last_segment_keeps_its_bytes_intact() {
+        for magic in [b"CHOW", b"CHO3", b"CHO9"] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || RegionWal::open(dir.path(), 4096, Arc::default());
+            let wal = open().unwrap();
+            wal.append_and_sync(&[entry(1)], None).unwrap();
+            drop(wal);
+            let path = segment_path(dir.path(), list_segment_ids(dir.path()).unwrap()[0]);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[..4].copy_from_slice(magic);
+            fs::write(&path, &bytes).unwrap();
+            assert!(open().is_err());
+            assert_eq!(fs::read(path).unwrap(), bytes);
         }
     }
 
@@ -1131,22 +1138,27 @@ mod tests {
         let wal = open();
         wal.append_and_sync(&[entry(1)], Some(state(1))).unwrap();
         wal.append_and_sync(&[entry(2)], None).unwrap();
-        wal.purge_segments_up_to(1).unwrap();
+        let first = LogId::new_term_index(3, 0);
+        wal.purge_through(first).unwrap();
+        let durable = WalHardState {
+            purged: Some(first),
+            ..state(1)
+        };
         drop(wal);
         let wal = open();
-        assert_eq!(wal.hard_state(), state(1));
+        assert_eq!(wal.hard_state(), durable);
         assert!(wal.truncate_from(1).is_err());
         assert!(
             wal.append_and_sync(
                 &[],
                 Some(WalHardState {
                     vote: Some(openraft::Vote::new(3, 9)),
-                    ..state(1)
+                    ..durable
                 })
             )
             .is_err()
         );
         assert!(wal.append_and_sync(&[], Some(state(0))).is_err());
-        assert_eq!(wal.hard_state(), state(1));
+        assert_eq!(wal.hard_state(), durable);
     }
 }

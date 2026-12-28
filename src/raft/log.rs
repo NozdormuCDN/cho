@@ -224,15 +224,7 @@ impl Shared {
             }
             Fence::Purge(log) => {
                 let mut p = self.progress.write();
-                state.purged = Some(log);
-                self.wal
-                    .append_and_sync(&[], Some(state))
-                    .map_err(io::Error::other)?;
-                self.wal
-                    .set_compacted_floor(log.index + 1, log.leader_id.term);
-                self.wal
-                    .purge_segments_up_to(log.index + 1)
-                    .map_err(io::Error::other)?;
+                self.wal.purge_through(log).map_err(io::Error::other)?;
                 if p.flushed.is_none_or(|last| last.index < log.index) {
                     p.flushed = Some(log);
                     p.submitted = p.flushed;
