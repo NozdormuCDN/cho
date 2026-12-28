@@ -94,6 +94,22 @@ pub struct StoredLease {
     pub attached_keys: BTreeSet<Vec<u8>>,
 }
 
+impl StoredLease {
+    pub(crate) fn validate_grant(id: i64, ttl: i64) -> Result<(), StorageError> {
+        if id <= 0 {
+            return Err(StorageError::InvalidArgument(
+                "lease ID must be positive".to_owned(),
+            ));
+        }
+        if ttl > 9_000_000_000 {
+            return Err(StorageError::InvalidArgument(
+                "lease TTL exceeds maximum".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Portable MVCC state machine snapshot image used for Raft `InstallSnapshot` and
 /// `Maintenance/Snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -610,11 +626,7 @@ impl MvccEngine {
         id: i64,
         ttl: i64,
     ) -> Result<LeaseGrantResponse, StorageError> {
-        if id <= 0 {
-            return Err(StorageError::InvalidArgument(
-                "lease ID must be positive".to_owned(),
-            ));
-        }
+        StoredLease::validate_grant(id, ttl)?;
         let mut root = self.root.write();
         let ttl = ttl.max(1);
         if index == 0 || index > root.meta.applied_log_index {

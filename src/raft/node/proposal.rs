@@ -36,10 +36,8 @@ impl RaftNode {
             RaftCommand::Put(req) => req.validate(),
             RaftCommand::DeleteRange(req) => req.validate(),
             RaftCommand::Txn(req) => req.validate(),
-            RaftCommand::LeaseGrant { ttl, .. } if *ttl > 9_000_000_000 => {
-                return Err(ChoWireError::InvalidArgument(
-                    "lease TTL exceeds maximum".to_owned(),
-                ));
+            RaftCommand::LeaseGrant { id, ttl } => {
+                crate::storage::StoredLease::validate_grant(*id, *ttl)
             }
             _ => Ok(()),
         }

@@ -230,6 +230,7 @@ impl Manifest {
             manifest.meta,
             manifest.members.clone(),
             manifest.leases.clone(),
+            manifest.member_id.is_some(),
         )?;
         let mut next = manifest.meta.compacted_revision.max(2);
         for segment in &manifest.segments {
@@ -265,7 +266,7 @@ pub(super) enum Cut {
 }
 
 pub(super) struct Images {
-    member_id: Option<u64>,
+    pub(super) member_id: Option<u64>,
     path: PathBuf,
     _lock: File,
     directory: File,

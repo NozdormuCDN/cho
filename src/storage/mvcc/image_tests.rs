@@ -2,6 +2,66 @@ use super::*;
 use std::fs;
 use tempfile::tempdir;
 
+#[cfg(feature = "server")]
+#[test]
+fn bound_snapshots_require_real_members_and_replayable_lease_grants() {
+    use crate::storage::wal::LogId;
+    use std::collections::BTreeMap;
+
+    let dir = tempdir().unwrap();
+    let (db, _wal) = MvccEngine::open_volume(
+        MvccConfig::new(dir.path().join("state"), 42),
+        Arc::default(),
+        1,
+        dir.path().join("wal"),
+        4096,
+    )
+    .unwrap();
+    let membership = |id| {
+        Membership::new(
+            Some(LogId::new_term_index(1, 0)),
+            ClusterMembership::new(
+                vec![BTreeSet::from([1])],
+                BTreeMap::from([(
+                    1,
+                    ClusterMember {
+                        id,
+                        peer_urls: vec!["quic://127.0.0.1:2380".to_owned()],
+                        ..Default::default()
+                    },
+                )]),
+            )
+            .unwrap(),
+        )
+    };
+    let original = db.export_snapshot().unwrap();
+    let mut image = original.clone();
+    image.last_included_index = 2;
+    image.last_included_term = 1;
+    image.members = membership(1);
+    image.leases.push(StoredLease {
+        id: 7,
+        granted_ttl: 60,
+        grant_index: 2,
+        attached_keys: BTreeSet::new(),
+    });
+    let mut invalid = image.clone();
+    invalid.leases[0].granted_ttl = i64::MAX;
+    assert!(db.install_snapshot(&invalid).is_err());
+    invalid = image.clone();
+    invalid.leases[0].grant_index = 0;
+    assert!(db.install_snapshot(&invalid).is_err());
+    for id in [0, 2] {
+        invalid = image.clone();
+        invalid.members = membership(id);
+        assert!(db.install_snapshot(&invalid).is_err());
+    }
+    assert!(db.apply_lease_grant(1, 1, 1, 5, i64::MAX).is_err());
+    assert_eq!(db.export_snapshot().unwrap(), original);
+    db.install_snapshot(&image).unwrap();
+    assert_eq!(db.export_snapshot().unwrap(), image);
+}
+
 #[cfg(feature = "raft")]
 #[test]
 fn snapshot_view_pins_encrypted_spill_and_preserves_the_portable_format() {

@@ -18,6 +18,7 @@ impl Restore {
         meta: PersistedMeta,
         members: Membership,
         leases: Vec<StoredLease>,
+        bound: bool,
     ) -> Result<Self, StorageError> {
         if meta.current_revision == 0
             || meta.current_revision > i64::MAX.cast_unsigned()
@@ -27,9 +28,20 @@ impl Restore {
                 "invalid snapshot revision".to_owned(),
             ));
         }
+        let membership = members.membership();
+        let voters = membership.get_joint_config();
         if members.log_id().is_some_and(|log| {
             log.index >= meta.applied_log_index || log.leader_id.term > meta.applied_log_term
-        }) || members.nodes().any(|(&id, _)| id == 0)
+        }) || members
+            .nodes()
+            .any(|(&id, node)| id == 0 || (bound && id != node.id))
+            || (bound
+                && meta.applied_log_index > 0
+                && (members.log_id().is_none() || voters.is_empty()))
+            || voters.iter().any(std::collections::BTreeSet::is_empty)
+            || members
+                .voter_ids()
+                .any(|id| membership.get_node(&id).is_none())
         {
             return Err(StorageError::Integrity(
                 "invalid snapshot membership".to_owned(),
@@ -41,8 +53,9 @@ impl Restore {
             ..Root::default()
         };
         for lease in leases {
-            if lease.id <= 0
+            if StoredLease::validate_grant(lease.id, lease.granted_ttl).is_err()
                 || lease.granted_ttl <= 0
+                || (bound && lease.grant_index == 0)
                 || lease.grant_index > meta.applied_log_index
                 || Arc::make_mut(&mut root.leases)
                     .insert(lease.id, Arc::new(lease))
@@ -330,7 +343,12 @@ impl MvccEngine {
             current_revision: snap.current_revision,
             compacted_revision: snap.compacted_revision,
         };
-        let mut restored = Restore::new(meta, snap.members.clone(), snap.leases.clone())?;
+        let mut restored = Restore::new(
+            meta,
+            snap.members.clone(),
+            snap.leases.clone(),
+            images.member_id.is_some(),
+        )?;
         for v in &snap.key_versions {
             if v.is_tombstone != (v.version == 0)
                 || (v.is_tombstone && !v.plaintext_value.is_empty())
