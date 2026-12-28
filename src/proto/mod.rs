@@ -253,6 +253,45 @@ mod tests {
     }
 
     #[test]
+    fn grpc_encodes_payloads_in_place_with_canonical_submessage_lengths() {
+        use crate::proto::etcd_wire::{ProtoError, encode_varint};
+        use crate::proto::grpc::{GRPC_HEADER_LEN, encode_grpc_raw_frame};
+
+        struct Framed(RangeResponse);
+        impl ProtoMessage for Framed {
+            fn encode_proto(&self, out: &mut Vec<u8>) {
+                assert_eq!(out, &[0; GRPC_HEADER_LEN]);
+                self.0.encode_proto(out);
+            }
+
+            fn decode_proto(buf: &[u8]) -> Result<Self, ProtoError> {
+                RangeResponse::decode_proto(buf).map(Self)
+            }
+        }
+
+        let mut expected = vec![10, 0];
+        let mut message = RangeResponse::default();
+        for length in [0, 1, 125, 126, 127, 128, 16_380, 16_381, 16_382, 131_072] {
+            let kv = KeyValue {
+                value: vec![0xab; length],
+                ..Default::default()
+            };
+            let encoded = kv.to_proto_bytes();
+            expected.push(18);
+            encode_varint(encoded.len() as u64, &mut expected);
+            expected.extend(encoded);
+            message.kvs.push(kv);
+        }
+        let wire = encode_grpc_message(&Framed(message.clone()));
+        assert_eq!(wire, encode_grpc_raw_frame(&expected));
+        assert_eq!(
+            decode_unary_grpc_message::<RangeResponse>(&wire, DEFAULT_MAX_GRPC_FRAME_BYTES)
+                .unwrap(),
+            message
+        );
+    }
+
+    #[test]
     fn bulk_put_keeps_the_wire_format_and_emits_the_value_in_one_slice() {
         struct LongestSlice(usize);
         impl Extend<u8> for LongestSlice {

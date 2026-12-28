@@ -26,7 +26,7 @@ use crate::proto::{
 use crate::raft::{RaftNode, RaftTlsMaterial, build_mtls_server_config};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
-use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
@@ -37,37 +37,32 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::server::config::ChoError;
 
-/// Streaming HTTP/2 response body yielding both `DATA` frames and gRPC `HEADERS` trailers.
-pub(crate) struct FrameChannelBody {
-    rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
+enum ResponseBody {
+    Fixed(Option<Bytes>, Option<HeaderMap>),
+    Stream(mpsc::Receiver<Result<Frame<Bytes>, Infallible>>),
 }
 
-impl FrameChannelBody {
-    fn new(rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>) -> Self {
-        Self { rx }
-    }
-
-    fn single_bytes(payload: Bytes) -> Self {
-        let (tx, rx) = mpsc::channel(1);
-        let _ = tx.try_send(Ok(Frame::data(payload)));
-        Self { rx }
-    }
-
-    fn empty() -> Self {
-        let (_tx, rx) = mpsc::channel(1);
-        Self { rx }
-    }
-}
-
-impl Body for FrameChannelBody {
+impl Body for ResponseBody {
     type Data = Bytes;
     type Error = Infallible;
 
+    fn is_end_stream(&self) -> bool {
+        matches!(self, Self::Fixed(None, None))
+    }
+
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        self.rx.poll_recv(cx)
+        match self.get_mut() {
+            Self::Fixed(data, trailers) => Poll::Ready(
+                data.take()
+                    .map(Frame::data)
+                    .or_else(|| trailers.take().map(Frame::trailers))
+                    .map(Ok),
+            ),
+            Self::Stream(rx) => rx.poll_recv(cx),
+        }
     }
 }
 
@@ -134,14 +129,14 @@ async fn route_client_h2_request(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
     shutdown_rx: watch::Receiver<bool>,
-) -> Result<Response<FrameChannelBody>, Infallible> {
+) -> Result<Response<ResponseBody>, Infallible> {
     if req.method() != Method::POST {
-        let mut resp = Response::new(FrameChannelBody::empty());
+        let mut resp = Response::new(ResponseBody::Fixed(None, None));
         *resp.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
         return Ok(resp);
     }
 
-    let path = req.uri().path().to_owned();
+    let path = req.uri().path();
     if path == FAST_RPC_CALL_PATH {
         return Ok(handle_fast_call(raft, req).await);
     }
@@ -149,7 +144,7 @@ async fn route_client_h2_request(
         return Ok(handle_fast_watch(raft, req).await);
     }
 
-    let Some(method) = EtcdGrpcMethod::from_path(&path) else {
+    let Some(method) = EtcdGrpcMethod::from_path(path) else {
         return Ok(grpc_error_response(
             GrpcStatus::Unimplemented,
             &format!("unknown gRPC method {path}"),
@@ -164,19 +159,16 @@ async fn route_client_h2_request(
     })
 }
 
-async fn handle_fast_call(
-    raft: Arc<RaftNode>,
-    req: Request<Incoming>,
-) -> Response<FrameChannelBody> {
+async fn handle_fast_call(raft: Arc<RaftNode>, req: Request<Incoming>) -> Response<ResponseBody> {
     let Ok(collected) = req.into_body().collect().await else {
-        let mut bad = Response::new(FrameChannelBody::empty());
+        let mut bad = Response::new(ResponseBody::Fixed(None, None));
         *bad.status_mut() = StatusCode::BAD_REQUEST;
         return bad;
     };
     let raw = collected.to_bytes();
     let Ok(fast_req) = decode_fast_frame::<ChoFastRequest>(&raw, DEFAULT_MAX_FAST_FRAME_BYTES)
     else {
-        let mut bad = Response::new(FrameChannelBody::empty());
+        let mut bad = Response::new(ResponseBody::Fixed(None, None));
         *bad.status_mut() = StatusCode::BAD_REQUEST;
         return bad;
     };
@@ -184,25 +176,22 @@ async fn handle_fast_call(
     // `forward_if_follower = false` so `ChoClient` receives `NotLeader` redirect URLs directly!
     let fast_resp = raft.execute_fast(fast_req, false).await;
     if let Ok(frame) = encode_fast_frame(&fast_resp, DEFAULT_MAX_FAST_FRAME_BYTES) {
-        let mut ok = Response::new(FrameChannelBody::single_bytes(frame));
+        let mut ok = Response::new(ResponseBody::Fixed(Some(frame), None));
         ok.headers_mut().insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/x-cho-postcard"),
         );
         ok
     } else {
-        let mut err = Response::new(FrameChannelBody::empty());
+        let mut err = Response::new(ResponseBody::Fixed(None, None));
         *err.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
         err
     }
 }
 
-async fn handle_fast_watch(
-    raft: Arc<RaftNode>,
-    req: Request<Incoming>,
-) -> Response<FrameChannelBody> {
+async fn handle_fast_watch(raft: Arc<RaftNode>, req: Request<Incoming>) -> Response<ResponseBody> {
     let Ok(collected) = req.into_body().collect().await else {
-        let mut bad = Response::new(FrameChannelBody::empty());
+        let mut bad = Response::new(ResponseBody::Fixed(None, None));
         *bad.status_mut() = StatusCode::BAD_REQUEST;
         return bad;
     };
@@ -210,7 +199,7 @@ async fn handle_fast_watch(
     let Ok(ChoFastRequest::Watch(create)) =
         decode_fast_frame::<ChoFastRequest>(&raw, DEFAULT_MAX_FAST_FRAME_BYTES)
     else {
-        let mut bad = Response::new(FrameChannelBody::empty());
+        let mut bad = Response::new(ResponseBody::Fixed(None, None));
         *bad.status_mut() = StatusCode::BAD_REQUEST;
         return bad;
     };
@@ -241,7 +230,7 @@ async fn handle_fast_watch(
         }
     });
 
-    let mut resp = Response::new(FrameChannelBody::new(rx));
+    let mut resp = Response::new(ResponseBody::Stream(rx));
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/x-cho-postcard"),
@@ -254,7 +243,7 @@ async fn handle_grpc_unary(
     raft: Arc<RaftNode>,
     method: EtcdGrpcMethod,
     req: Request<Incoming>,
-) -> Response<FrameChannelBody> {
+) -> Response<ResponseBody> {
     let Ok(collected) = req.into_body().collect().await else {
         return grpc_error_response(GrpcStatus::InvalidArgument, "failed reading gRPC body");
     };
@@ -426,7 +415,7 @@ impl Write for SnapshotWriter<'_> {
 async fn handle_grpc_snapshot_stream(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
-) -> Response<FrameChannelBody> {
+) -> Response<ResponseBody> {
     let Ok(collected) = req.into_body().collect().await else {
         return grpc_error_response(
             GrpcStatus::InvalidArgument,
@@ -475,14 +464,14 @@ async fn handle_grpc_snapshot_stream(
         };
         let _ = tx.send(Ok(Frame::trailers(trailers))).await;
     });
-    grpc_streaming_response(rx)
+    grpc_response(ResponseBody::Stream(rx))
 }
 
 fn handle_grpc_keepalive_stream(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Response<FrameChannelBody> {
+) -> Response<ResponseBody> {
     let mut body = req.into_body();
     let (tx, rx) = mpsc::channel(64);
 
@@ -549,14 +538,14 @@ fn handle_grpc_keepalive_stream(
             .await;
     });
 
-    grpc_streaming_response(rx)
+    grpc_response(ResponseBody::Stream(rx))
 }
 
 fn handle_grpc_watch_stream(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Response<FrameChannelBody> {
+) -> Response<ResponseBody> {
     let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
         let decoder = GrpcFrameDecoder::new(DEFAULT_MAX_GRPC_FRAME_BYTES);
@@ -601,24 +590,19 @@ fn handle_grpc_watch_stream(
         };
         let _ = tx.send(Ok(Frame::trailers(trailers))).await;
     });
-    grpc_streaming_response(rx)
+    grpc_response(ResponseBody::Stream(rx))
 }
 
-fn grpc_ok_unary_response<M: ProtoMessage>(msg: &M) -> Response<FrameChannelBody> {
-    let (tx, rx) = mpsc::channel(2);
-    let _ = tx.try_send(Ok(Frame::data(encode_grpc_message(msg))));
-    let _ = tx.try_send(Ok(Frame::trailers(build_grpc_trailers(
-        GrpcStatus::Ok,
-        None,
-    ))));
-    grpc_streaming_response(rx)
+fn grpc_ok_unary_response<M: ProtoMessage>(msg: &M) -> Response<ResponseBody> {
+    grpc_response(ResponseBody::Fixed(
+        Some(encode_grpc_message(msg)),
+        Some(build_grpc_trailers(GrpcStatus::Ok, None)),
+    ))
 }
 
-fn grpc_error_response(status: GrpcStatus, message: &str) -> Response<FrameChannelBody> {
-    let (tx, rx) = mpsc::channel(1);
+fn grpc_error_response(status: GrpcStatus, message: &str) -> Response<ResponseBody> {
     let trailers = build_grpc_trailers(status, Some(message));
-    let _ = tx.try_send(Ok(Frame::trailers(trailers.clone())));
-    let mut resp = grpc_streaming_response(rx);
+    let mut resp = grpc_response(ResponseBody::Fixed(None, Some(trailers.clone())));
     // Populate trailers-only fallback headers as well so both trailers-only and trailer-frame
     // HTTP/2 gRPC clients decode the error cleanly.
     for (k, v) in &trailers {
@@ -627,11 +611,34 @@ fn grpc_error_response(status: GrpcStatus, message: &str) -> Response<FrameChann
     resp
 }
 
-fn grpc_streaming_response(
-    rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
-) -> Response<FrameChannelBody> {
-    let mut resp = Response::new(FrameChannelBody::new(rx));
+fn grpc_response(body: ResponseBody) -> Response<ResponseBody> {
+    let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(GRPC_CONTENT_TYPE));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unary_bodies_finish_after_the_last_data_or_trailers() {
+        let mut response = grpc_ok_unary_response(&EmptyProtoRequest).into_body();
+        assert!(response.frame().await.unwrap().unwrap().is_data());
+        assert!(!response.is_end_stream());
+        let trailers = response
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(trailers["grpc-status"], "0");
+        assert!(response.is_end_stream());
+        assert!(response.frame().await.is_none());
+        let mut error = grpc_error_response(GrpcStatus::InvalidArgument, "invalid").into_body();
+        assert!(error.frame().await.unwrap().unwrap().is_trailers());
+        assert!(error.is_end_stream());
+    }
 }

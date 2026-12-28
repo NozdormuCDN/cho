@@ -176,10 +176,18 @@ fn encode_str_if_nonempty(field_num: u32, s: &str, out: &mut Vec<u8>) {
 
 #[inline]
 fn encode_submsg<M: ProtoMessage>(field_num: u32, msg: &M, always: bool, out: &mut Vec<u8>) {
-    let sub = msg.to_proto_bytes();
-    if always || !sub.is_empty() {
-        encode_bytes_always(field_num, &sub, out);
+    let start = out.len();
+    encode_tag(field_num, WIRE_LEN, out);
+    let payload = out.len();
+    msg.encode_proto(out);
+    let end = out.len();
+    if !always && payload == end {
+        out.truncate(start);
+        return;
     }
+    encode_varint((end - payload) as u64, out);
+    let prefix = out.len() - end;
+    out[payload..].rotate_right(prefix);
 }
 
 #[inline]
@@ -280,6 +288,7 @@ impl ProtoMessage for ResponseHeader {
 
 impl ProtoMessage for KeyValue {
     fn encode_proto(&self, out: &mut Vec<u8>) {
+        out.reserve(self.key.len() + self.value.len() + 64);
         encode_bytes_if_nonempty(1, &self.key, out);
         encode_u64_if_nonzero(2, self.create_revision, out);
         encode_u64_if_nonzero(3, self.mod_revision, out);
