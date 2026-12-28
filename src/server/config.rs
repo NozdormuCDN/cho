@@ -14,6 +14,9 @@ use aws_lc_rs::rand::fill as rand_fill;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+pub(super) const MVCC_FILE: &str = "mvcc.redb";
+pub(super) const WAL_DIR: &str = "wal";
+
 /// Top-level error returned by `cho` node lifecycle and CLI operations.
 #[derive(Debug, thiserror::Error)]
 pub enum ChoError {
@@ -328,15 +331,9 @@ impl ChoDaemonToml {
     /// Returns [`ChoError`] if TLS files cannot be read or KEK loading/generation fails.
     pub fn into_node_config(self) -> Result<ChoNodeConfig, ChoError> {
         let tls = ChoTlsConfig::from_pem_files(&self.ca_file, &self.cert_file, &self.key_file)?;
-        let encryption_key = match &self.kek_file {
-            Some(path) => Some(load_or_generate_kek(path, self.auto_generate_kek)?),
-            None => None,
-        };
-        let encrypt_mode = match (self.encrypt_mode, encryption_key.is_some()) {
-            (Some(mode), _) => mode,
-            (None, true) => EncryptMode::SecretsOnly,
-            (None, false) => EncryptMode::None,
-        };
+        let fresh = !self.data_dir.join(MVCC_FILE).try_exists()?
+            && !self.data_dir.join(WAL_DIR).try_exists()?;
+        let (encrypt_mode, encryption_key) = self.encryption(fresh && self.auto_generate_kek)?;
 
         let resolved_name = self
             .name
@@ -385,6 +382,23 @@ impl ChoDaemonToml {
         cfg.peer_max_window_bytes = self.peer_max_window_bytes;
         Ok(cfg)
     }
+
+    pub(super) fn encryption(
+        &self,
+        generate: bool,
+    ) -> Result<(EncryptMode, Option<[u8; 32]>), ChoError> {
+        let key = self
+            .kek_file
+            .as_deref()
+            .map(|path| load_or_generate_kek(path, generate))
+            .transpose()?;
+        let mode = self.encrypt_mode.unwrap_or(if key.is_some() {
+            EncryptMode::SecretsOnly
+        } else {
+            EncryptMode::None
+        });
+        Ok((mode, key))
+    }
 }
 
 fn load_or_generate_kek(path: &Path, auto_generate: bool) -> Result<[u8; 32], ChoError> {
@@ -396,7 +410,7 @@ fn load_or_generate_kek(path: &Path, auto_generate: bool) -> Result<[u8; 32], Ch
     }
     if !auto_generate {
         return Err(ChoError::Config(format!(
-            "KEK file {} does not exist and auto_generate_kek is false",
+            "missing KEK at {} (generation requires a new volume and auto_generate_kek)",
             path.display()
         )));
     }
@@ -421,5 +435,8 @@ fn load_or_generate_kek(path: &Path, auto_generate: bool) -> Result<[u8; 32], Ch
     drop(f);
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::File::open(parent)?.sync_all()?;
+    }
     Ok(*key)
 }

@@ -30,6 +30,8 @@ use crate::storage::cache::{RangeFlightKey, RangeSingleflight, ShardedS3Fifo};
 use crate::storage::congestion::ChoCongestionController;
 use crate::storage::error::StorageError;
 
+#[cfg(feature = "server")]
+pub(crate) mod checkpoint;
 mod key;
 
 pub use key::{decode_composite_key, encode_composite_key};
@@ -41,6 +43,27 @@ const LEASES_TABLE: TableDefinition<'static, i64, &[u8]> = TableDefinition::new(
 
 const META_STATE_KEY: &str = "state";
 const META_MEMBERS_KEY: &str = "members";
+const META_FORMAT_KEY: &str = "format";
+
+#[doc = "Writer epoch for the combined WAL, Raft commands, MVCC tables and envelopes."]
+pub const STORAGE_FORMAT: u8 = 1;
+
+#[doc = "Persistent epochs this build can read, including unmarked epoch 1 volumes."]
+pub const READABLE_FORMATS: &[u8] = &[STORAGE_FORMAT];
+
+fn read_format(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<u8, StorageError> {
+    let raw = table
+        .get(META_FORMAT_KEY)
+        .map_err(|e| StorageError::Redb(e.to_string()))?;
+    match raw.as_ref().map_or(&[1][..], redb::AccessGuard::value) {
+        [version] if READABLE_FORMATS.contains(version) => Ok(*version),
+        _ => Err(StorageError::Integrity(
+            "unsupported Cho storage format".to_owned(),
+        )),
+    }
+}
 
 const ENVELOPE_TAG_PLAINTEXT: u8 = 0x00;
 const ENVELOPE_TAG_AES256GCM: u8 = 0x01;
@@ -220,16 +243,55 @@ impl ValueCipher {
             ))),
         }
     }
+
+    fn lookup_key_at_rev<T>(
+        &self,
+        tbl: &T,
+        key: &[u8],
+        target_rev: u64,
+        keys_only: bool,
+    ) -> Result<Option<KeyValue>, StorageError>
+    where
+        T: ReadableTable<&'static [u8], &'static [u8]>,
+    {
+        let start = encode_composite_key(key, target_rev);
+        let end = encode_composite_key(key, 0);
+        let mut iter = tbl
+            .range(start.as_slice()..=end.as_slice())
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let Some(first) = iter.next() else {
+            return Ok(None);
+        };
+        let (ck, cv) = first.map_err(|e| StorageError::Redb(e.to_string()))?;
+        let (_, mod_rev) = decode_composite_key(ck.value())?;
+        let rec: StoredVersionRecord = postcard::from_bytes(cv.value())?;
+        if rec.is_tombstone {
+            return Ok(None);
+        }
+        let value = if keys_only {
+            Vec::new()
+        } else {
+            (*self.open(key, mod_rev, &rec.envelope_value)?).clone()
+        };
+        Ok(Some(KeyValue {
+            key: key.to_vec(),
+            create_revision: rec.create_revision,
+            mod_revision: mod_rev,
+            version: rec.version,
+            value,
+            lease: rec.lease,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistedMeta {
-    cluster_id: u64,
-    current_revision: u64,
+pub(crate) struct PersistedMeta {
+    pub(crate) cluster_id: u64,
+    pub(crate) current_revision: u64,
     compacted_revision: u64,
     pruned_up_to_revision: u64,
-    applied_log_index: u64,
-    applied_log_term: u64,
+    pub(crate) applied_log_index: u64,
+    pub(crate) applied_log_term: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,7 +439,7 @@ pub struct RedbMvccEngine {
     compacted_revision: AtomicU64,
     applied_log_index: AtomicU64,
     applied_log_term: AtomicU64,
-    cluster_id: AtomicU64,
+    cluster_id: u64,
     unsynced_commits: AtomicU64,
     durable_checkpoint_interval: u64,
 }
@@ -399,6 +461,13 @@ impl RedbMvccEngine {
             })?;
         }
         let cipher = ValueCipher::new(cfg.encrypt_mode, cfg.encryption_key.as_ref())?;
+        let existing_db = cfg
+            .db_path
+            .try_exists()
+            .map_err(|source| StorageError::Io {
+                path: cfg.db_path.clone(),
+                source,
+            })?;
         let db = Database::create(&cfg.db_path)
             .map_err(|e| StorageError::Redb(format!("open {}: {e}", cfg.db_path.display())))?;
 
@@ -410,6 +479,7 @@ impl RedbMvccEngine {
                 let mut meta_tbl = wtxn
                     .open_table(META_TABLE)
                     .map_err(|e| StorageError::Redb(e.to_string()))?;
+                read_format(&meta_tbl)?;
                 let _ = wtxn
                     .open_table(KEY_REVS_TABLE)
                     .map_err(|e| StorageError::Redb(e.to_string()))?;
@@ -426,8 +496,21 @@ impl RedbMvccEngine {
                     .map(|g| postcard::from_bytes::<PersistedMeta>(g.value()))
                     .transpose()?;
                 if let Some(m) = existing {
+                    if m.cluster_id != cfg.cluster_id {
+                        return Err(StorageError::Integrity(
+                            "configured cluster differs from stored cluster".to_owned(),
+                        ));
+                    }
                     m
                 } else {
+                    if existing_db {
+                        return Err(StorageError::Integrity(
+                            "missing Cho state metadata".to_owned(),
+                        ));
+                    }
+                    meta_tbl
+                        .insert(META_FORMAT_KEY, [STORAGE_FORMAT].as_slice())
+                        .map_err(|e| StorageError::Redb(e.to_string()))?;
                     let init = PersistedMeta {
                         cluster_id: cfg.cluster_id,
                         current_revision: 1,
@@ -465,7 +548,7 @@ impl RedbMvccEngine {
             compacted_revision: AtomicU64::new(meta.compacted_revision),
             applied_log_index: AtomicU64::new(meta.applied_log_index),
             applied_log_term: AtomicU64::new(meta.applied_log_term),
-            cluster_id: AtomicU64::new(meta.cluster_id),
+            cluster_id: meta.cluster_id,
             unsynced_commits: AtomicU64::new(0),
             durable_checkpoint_interval: cfg.durable_checkpoint_interval.max(1),
         })
@@ -491,8 +574,8 @@ impl RedbMvccEngine {
 
     /// Returns the cluster ID persisted in `META`.
     #[must_use]
-    pub fn cluster_id(&self) -> u64 {
-        self.cluster_id.load(Ordering::Acquire)
+    pub const fn cluster_id(&self) -> u64 {
+        self.cluster_id
     }
 
     /// Returns the current MVCC store revision (`>= 1`).
@@ -539,7 +622,7 @@ impl RedbMvccEngine {
     ///
     /// Returns [`StorageError`] if committing the durable checkpoint fails.
     pub fn flush_durable(&self) -> Result<(), StorageError> {
-        let meta = *self.write_gate.lock();
+        let meta = self.write_gate.lock();
         let mut wtxn = self
             .db
             .begin_write()
@@ -550,7 +633,7 @@ impl RedbMvccEngine {
             let mut tbl = wtxn
                 .open_table(META_TABLE)
                 .map_err(|e| StorageError::Redb(e.to_string()))?;
-            let bytes = postcard::to_stdvec(&meta)?;
+            let bytes = postcard::to_stdvec(&*meta)?;
             tbl.insert(META_STATE_KEY, bytes.as_slice())
                 .map_err(|e| StorageError::Redb(e.to_string()))?;
         }
@@ -572,7 +655,8 @@ impl RedbMvccEngine {
         log_term: u64,
         members: Option<&[ClusterMember]>,
     ) -> Result<(), StorageError> {
-        let mut meta = self.write_gate.lock();
+        let mut committed = self.write_gate.lock();
+        let mut meta = *committed;
         if log_index != 0 && log_index <= meta.applied_log_index {
             return Ok(());
         }
@@ -589,7 +673,7 @@ impl RedbMvccEngine {
             meta.applied_log_index = log_index;
             meta.applied_log_term = log_term;
         }
-        self.save_meta_and_commit(&mut meta, wtxn)
+        self.save_meta_and_commit(&mut committed, meta, wtxn)
     }
 
     /// Loads persisted [`ClusterMember`] descriptors from `META`, if any.
@@ -627,7 +711,8 @@ impl RedbMvccEngine {
         member_id: u64,
         req: &PutRequest,
     ) -> Result<(PutResponse, Option<CommittedWatchBatch>), StorageError> {
-        let mut meta = self.write_gate.lock();
+        let mut committed = self.write_gate.lock();
+        let mut meta = *committed;
         if log_index != 0 && log_index <= meta.applied_log_index {
             let hdr = self.make_header(member_id, log_term, meta.current_revision);
             return Ok((
@@ -659,7 +744,7 @@ impl RedbMvccEngine {
             meta.applied_log_index = log_index;
             meta.applied_log_term = log_term;
         }
-        self.save_meta_and_commit(&mut meta, wtxn)?;
+        self.save_meta_and_commit(&mut committed, meta, wtxn)?;
 
         self.cache.put(&new_kv);
         let watch_ev = WatchEvent {
@@ -694,7 +779,8 @@ impl RedbMvccEngine {
         member_id: u64,
         req: &DeleteRangeRequest,
     ) -> Result<(DeleteRangeResponse, Option<CommittedWatchBatch>), StorageError> {
-        let mut meta = self.write_gate.lock();
+        let mut committed = self.write_gate.lock();
+        let mut meta = *committed;
         if log_index != 0 && log_index <= meta.applied_log_index {
             let hdr = self.make_header(member_id, log_term, meta.current_revision);
             return Ok((
@@ -736,7 +822,7 @@ impl RedbMvccEngine {
             meta.applied_log_term = log_term;
         }
         let final_rev = meta.current_revision;
-        self.save_meta_and_commit(&mut meta, wtxn)?;
+        self.save_meta_and_commit(&mut committed, meta, wtxn)?;
 
         for prev in &deleted_prevs {
             self.cache.invalidate(&prev.key);
@@ -782,7 +868,8 @@ impl RedbMvccEngine {
         member_id: u64,
         req: &TxnRequest,
     ) -> Result<(TxnResponse, Option<CommittedWatchBatch>), StorageError> {
-        let mut meta = self.write_gate.lock();
+        let mut committed = self.write_gate.lock();
+        let mut meta = *committed;
         if log_index != 0 && log_index <= meta.applied_log_index {
             let hdr = self.make_header(member_id, log_term, meta.current_revision);
             return Ok((
@@ -831,7 +918,7 @@ impl RedbMvccEngine {
             meta.applied_log_term = log_term;
         }
         let final_rev = meta.current_revision;
-        self.save_meta_and_commit(&mut meta, wtxn)?;
+        self.save_meta_and_commit(&mut committed, meta, wtxn)?;
 
         for inv in &l1_invalidates {
             self.cache.invalidate(inv);
@@ -995,7 +1082,9 @@ impl RedbMvccEngine {
             .map_err(|e| StorageError::Redb(e.to_string()))?;
         for cmp in compares {
             if cmp.range_end.is_empty() {
-                let kv = self.lookup_key_at_rev(&tbl, &cmp.key, visible_rev, false)?;
+                let kv = self
+                    .cipher
+                    .lookup_key_at_rev(&tbl, &cmp.key, visible_rev, false)?;
                 if !eval_single_compare(cmp, kv.as_ref()) {
                     return Ok(false);
                 }
@@ -1047,7 +1136,9 @@ impl RedbMvccEngine {
             .open_table(LEASES_TABLE)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
 
-        let prev_kv = self.lookup_key_at_rev(&key_tbl, &req.key, new_rev, false)?;
+        let prev_kv = self
+            .cipher
+            .lookup_key_at_rev(&key_tbl, &req.key, new_rev, false)?;
         if (req.ignore_value || req.ignore_lease) && prev_kv.is_none() {
             return Err(StorageError::InvalidArgument(
                 "etcdserver: key not found for ignore_value/ignore_lease".to_owned(),
@@ -1279,7 +1370,8 @@ impl RedbMvccEngine {
         req: &CompactRequest,
     ) -> Result<CompactResponse, StorageError> {
         {
-            let mut meta = self.write_gate.lock();
+            let mut committed = self.write_gate.lock();
+            let mut meta = *committed;
             if log_index != 0 && log_index <= meta.applied_log_index {
                 let hdr = self.make_header(member_id, log_term, meta.current_revision);
                 return Ok(CompactResponse { header: hdr });
@@ -1302,7 +1394,7 @@ impl RedbMvccEngine {
                 meta.applied_log_index = log_index;
                 meta.applied_log_term = log_term;
             }
-            self.save_meta_and_commit(&mut meta, wtxn)?;
+            self.save_meta_and_commit(&mut committed, meta, wtxn)?;
         }
 
         if req.physical {
@@ -1321,7 +1413,8 @@ impl RedbMvccEngine {
     ///
     /// Returns [`StorageError`] on `redb` transaction failure.
     pub fn compact_step(&self, max_revisions: usize) -> Result<usize, StorageError> {
-        let mut meta = self.write_gate.lock();
+        let mut committed = self.write_gate.lock();
+        let mut meta = *committed;
         let target_compact = meta.compacted_revision;
         if target_compact == 0 || meta.pruned_up_to_revision >= target_compact {
             return Ok(0);
@@ -1357,7 +1450,7 @@ impl RedbMvccEngine {
 
         if highest_seen == meta.pruned_up_to_revision && touched_keys.is_empty() {
             meta.pruned_up_to_revision = target_compact;
-            self.save_meta_and_commit(&mut meta, wtxn)?;
+            self.save_meta_and_commit(&mut committed, meta, wtxn)?;
             return Ok(0);
         }
 
@@ -1417,7 +1510,7 @@ impl RedbMvccEngine {
             .max(1);
         meta.pruned_up_to_revision = highest_seen;
         let started = Instant::now();
-        self.save_meta_and_commit(&mut meta, wtxn)?;
+        self.save_meta_and_commit(&mut committed, meta, wtxn)?;
         let _ =
             self.congestion
                 .observe_io(pruned_bytes, started.elapsed(), pruned_bytes.max(1), false);
@@ -1442,7 +1535,8 @@ impl RedbMvccEngine {
                 "lease ID must be positive".to_owned(),
             ));
         }
-        let mut meta = self.write_gate.lock();
+        let mut committed = self.write_gate.lock();
+        let mut meta = *committed;
         if log_index != 0 && log_index <= meta.applied_log_index {
             let hdr = self.make_header(member_id, log_term, meta.current_revision);
             return Ok(LeaseGrantResponse {
@@ -1480,7 +1574,7 @@ impl RedbMvccEngine {
             meta.applied_log_term = log_term;
         }
         let cur_rev = meta.current_revision;
-        self.save_meta_and_commit(&mut meta, wtxn)?;
+        self.save_meta_and_commit(&mut committed, meta, wtxn)?;
 
         Ok(LeaseGrantResponse {
             header: self.make_header(member_id, log_term, cur_rev),
@@ -1508,7 +1602,8 @@ impl RedbMvccEngine {
         lease_id: i64,
         is_expiration: bool,
     ) -> Result<(LeaseRevokeResponse, Option<CommittedWatchBatch>), StorageError> {
-        let mut meta = self.write_gate.lock();
+        let mut committed = self.write_gate.lock();
+        let mut meta = *committed;
         if log_index != 0 && log_index <= meta.applied_log_index {
             let hdr = self.make_header(member_id, log_term, meta.current_revision);
             return Ok((LeaseRevokeResponse { header: hdr }, None));
@@ -1540,7 +1635,8 @@ impl RedbMvccEngine {
                 .map_err(|e| StorageError::Redb(e.to_string()))?;
             for key in &lease.attached_keys {
                 if let Some(prev) =
-                    self.lookup_key_at_rev(&key_tbl, key, meta.current_revision, false)?
+                    self.cipher
+                        .lookup_key_at_rev(&key_tbl, key, meta.current_revision, false)?
                     && prev.lease == lease_id
                 {
                     let tomb = StoredVersionRecord {
@@ -1607,7 +1703,7 @@ impl RedbMvccEngine {
             meta.applied_log_term = log_term;
         }
         let final_rev = meta.current_revision;
-        self.save_meta_and_commit(&mut meta, wtxn)?;
+        self.save_meta_and_commit(&mut committed, meta, wtxn)?;
 
         for k in &invalidated_keys {
             self.cache.invalidate(k);
@@ -1800,45 +1896,6 @@ impl RedbMvccEngine {
         Ok(resp)
     }
 
-    fn lookup_key_at_rev<T>(
-        &self,
-        tbl: &T,
-        key: &[u8],
-        target_rev: u64,
-        keys_only: bool,
-    ) -> Result<Option<KeyValue>, StorageError>
-    where
-        T: ReadableTable<&'static [u8], &'static [u8]>,
-    {
-        let start = encode_composite_key(key, target_rev);
-        let end = encode_composite_key(key, 0);
-        let mut iter = tbl
-            .range(start.as_slice()..=end.as_slice())
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let Some(first) = iter.next() else {
-            return Ok(None);
-        };
-        let (ck, cv) = first.map_err(|e| StorageError::Redb(e.to_string()))?;
-        let (_, mod_rev) = decode_composite_key(ck.value())?;
-        let rec: StoredVersionRecord = postcard::from_bytes(cv.value())?;
-        if rec.is_tombstone {
-            return Ok(None);
-        }
-        let value = if keys_only {
-            Vec::new()
-        } else {
-            (*self.cipher.open(key, mod_rev, &rec.envelope_value)?).clone()
-        };
-        Ok(Some(KeyValue {
-            key: key.to_vec(),
-            create_revision: rec.create_revision,
-            mod_revision: mod_rev,
-            version: rec.version,
-            value,
-            lease: rec.lease,
-        }))
-    }
-
     #[allow(clippy::too_many_lines)]
     fn scan_table_at_revision<T>(
         &self,
@@ -1853,7 +1910,9 @@ impl RedbMvccEngine {
     {
         // Single-key point query: exact O(log N) B-Tree range seek.
         if req.range_end.is_empty() {
-            let found = self.lookup_key_at_rev(tbl, &req.key, target_rev, req.keys_only)?;
+            let found = self
+                .cipher
+                .lookup_key_at_rev(tbl, &req.key, target_rev, req.keys_only)?;
             return match found {
                 Some(kv) => Ok(RangeResponse {
                     header,
@@ -1942,9 +2001,12 @@ impl RedbMvccEngine {
                         more = true;
                     }
                 }
-            } else if let Some(hist_kv) =
-                self.lookup_key_at_rev(tbl, &cur_key, target_rev, req.keys_only || !need_kv)?
-            {
+            } else if let Some(hist_kv) = self.cipher.lookup_key_at_rev(
+                tbl,
+                &cur_key,
+                target_rev,
+                req.keys_only || !need_kv,
+            )? {
                 total_count += 1;
                 if need_kv {
                     kvs.push(hist_kv);
@@ -2135,7 +2197,30 @@ impl RedbMvccEngine {
     ///
     /// Returns [`StorageError`] on `redb` transaction or cipher failure.
     pub fn install_snapshot(&self, snap: &MvccSnapshotData) -> Result<(), StorageError> {
-        let mut meta = self.write_gate.lock();
+        let mut committed = self.write_gate.lock();
+        if snap.cluster_id != committed.cluster_id
+            || snap.last_included_index < committed.applied_log_index
+            || snap.last_included_term < committed.applied_log_term
+            || snap.current_revision < committed.current_revision
+            || snap.compacted_revision > snap.current_revision
+        {
+            return Err(StorageError::Integrity(
+                "incompatible or stale MVCC snapshot".to_owned(),
+            ));
+        }
+        if snap.last_included_index == committed.applied_log_index
+            && committed.applied_log_index != 0
+        {
+            if snap.last_included_term != committed.applied_log_term
+                || snap.current_revision != committed.current_revision
+                || snap.members != self.load_persisted_members()?.unwrap_or_default()
+            {
+                return Err(StorageError::Integrity(
+                    "conflicting snapshot at applied index".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
         let mut wtxn = self
             .db
             .begin_write()
@@ -2143,9 +2228,32 @@ impl RedbMvccEngine {
         wtxn.set_durability(Durability::Immediate)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
 
-        let _ = wtxn.delete_table(KEY_REVS_TABLE);
-        let _ = wtxn.delete_table(REV_INDEX_TABLE);
-        let _ = wtxn.delete_table(LEASES_TABLE);
+        self.replace_snapshot_tables(&wtxn, snap)?;
+        let meta = PersistedMeta {
+            cluster_id: snap.cluster_id,
+            current_revision: snap.current_revision,
+            compacted_revision: snap.compacted_revision,
+            pruned_up_to_revision: snap.compacted_revision,
+            applied_log_index: snap.last_included_index,
+            applied_log_term: snap.last_included_term,
+        };
+        self.save_meta_and_commit(&mut committed, meta, wtxn)?;
+        self.cache.clear();
+        self.unsynced_commits.store(0, Ordering::Release);
+        Ok(())
+    }
+
+    fn replace_snapshot_tables(
+        &self,
+        wtxn: &WriteTransaction,
+        snap: &MvccSnapshotData,
+    ) -> Result<(), StorageError> {
+        wtxn.delete_table(KEY_REVS_TABLE)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        wtxn.delete_table(REV_INDEX_TABLE)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        wtxn.delete_table(LEASES_TABLE)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
 
         {
             let mut lease_tbl = wtxn
@@ -2227,18 +2335,6 @@ impl RedbMvccEngine {
                 .map_err(|e| StorageError::Redb(e.to_string()))?;
         }
 
-        *meta = PersistedMeta {
-            cluster_id: snap.cluster_id,
-            current_revision: snap.current_revision.max(1),
-            compacted_revision: snap.compacted_revision,
-            pruned_up_to_revision: snap.compacted_revision,
-            applied_log_index: snap.last_included_index,
-            applied_log_term: snap.last_included_term,
-        };
-        self.cluster_id.store(meta.cluster_id, Ordering::Release);
-        self.save_meta_and_commit(&mut meta, wtxn)?;
-        self.cache.clear();
-        self.unsynced_commits.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -2259,10 +2355,11 @@ impl RedbMvccEngine {
 
     fn save_meta_and_commit(
         &self,
-        meta: &mut PersistedMeta,
+        committed: &mut PersistedMeta,
+        meta: PersistedMeta,
         wtxn: WriteTransaction,
     ) -> Result<(), StorageError> {
-        let meta_bytes = postcard::to_stdvec(meta)?;
+        let meta_bytes = postcard::to_stdvec(&meta)?;
         {
             let mut tbl = wtxn
                 .open_table(META_TABLE)
@@ -2273,6 +2370,7 @@ impl RedbMvccEngine {
         let started = Instant::now();
         wtxn.commit()
             .map_err(|e| StorageError::Redb(e.to_string()))?;
+        *committed = meta;
         let elapsed = started.elapsed();
         let sz = u32::try_from(meta_bytes.len()).unwrap_or(64);
         let _ = self.congestion.observe_io(sz, elapsed, sz, false);

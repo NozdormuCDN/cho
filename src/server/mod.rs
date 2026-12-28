@@ -2,6 +2,7 @@
 //! and [`start_node`] to run `:2379` `etcd v3` mTLS gRPC, `:2380` Raft peer mTLS H2, and
 //! `/run/cho/cho.sock` Unix Domain Socket `postcard` fast-path servers simultaneously.
 
+mod checkpoint;
 pub mod config;
 mod grpc_server;
 mod uds_server;
@@ -16,6 +17,7 @@ use crate::storage::{ChoCongestionController, MvccConfig, RedbMvccEngine, Region
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+pub use checkpoint::{Checkpoint, probe_local};
 pub use config::{ChoDaemonToml, ChoError, ChoNodeConfig, ChoTlsConfig};
 
 /// Running `cho` consensus node handle owning the `:2379` mTLS gRPC/fast-path listener, `:2380`
@@ -68,18 +70,25 @@ impl ChoNodeHandle {
         }
 
         let congestion = Arc::new(ChoCongestionController::default());
-        let wal = Arc::new(RegionWal::open(
-            config.data_dir.join("wal"),
-            config.wal_segment_size_bytes,
-            Arc::clone(&congestion),
-        )?);
-
-        let mut mvcc_cfg = MvccConfig::new(config.data_dir.join("mvcc.redb"), config.cluster_id);
+        let db_path = config.data_dir.join(config::MVCC_FILE);
+        let wal_dir = config.data_dir.join(config::WAL_DIR);
+        if db_path.try_exists()? != wal_dir.try_exists()? {
+            return Err(ChoError::Config(
+                "incomplete Cho volume: expected mvcc.redb and wal together".to_owned(),
+            ));
+        }
+        let mut mvcc_cfg = MvccConfig::new(db_path, config.cluster_id);
         mvcc_cfg.encrypt_mode = config.encrypt_mode;
         mvcc_cfg.encryption_key = config.encryption_key;
         mvcc_cfg.l1_max_bytes = config.l1_cache_max_bytes;
         mvcc_cfg.l1_max_entries = config.l1_cache_max_entries;
         let mvcc = Arc::new(RedbMvccEngine::open(mvcc_cfg, Arc::clone(&congestion))?);
+        let wal = Arc::new(RegionWal::open(
+            wal_dir,
+            config.wal_segment_size_bytes,
+            Arc::clone(&congestion),
+        )?);
+        fs::File::open(&config.data_dir)?.sync_all()?;
 
         let raft_tls = config.tls.to_raft_material();
         let raft_cfg = RaftConfig {

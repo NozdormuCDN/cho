@@ -23,7 +23,8 @@ use crate::proto::{
     RangeRequest, RangeResponse, WatchCreateRequest,
 };
 use crate::storage::{
-    ChoCongestionController, MvccSnapshotData, RedbMvccEngine, RegionWal, WalHardState, WalLogEntry,
+    ChoCongestionController, MvccSnapshotData, RedbMvccEngine, RegionWal, StorageError,
+    WalHardState, WalLogEntry,
 };
 
 use crate::raft::transport::{PeerClient, spawn_peer_server};
@@ -189,7 +190,10 @@ impl RaftNode {
         ));
 
         let hard_state = wal.hard_state();
-        let (persisted_applied, _) = mvcc.applied_position();
+        let (persisted_applied, applied_term) = mvcc.applied_position();
+        if persisted_applied > 0 && wal.term_of(persisted_applied).is_none() {
+            wal.set_compacted_floor(persisted_applied, applied_term);
+        }
         let mut voters = BTreeMap::new();
         let mut learners = BTreeMap::new();
 
@@ -263,7 +267,7 @@ impl RaftNode {
             voted_for: hard_state.voted_for,
             leader_id: None,
             leader_client_urls: Vec::new(),
-            commit_index: hard_state.commit_index,
+            commit_index: hard_state.commit_index.max(persisted_applied),
             applied_index: persisted_applied,
             voters,
             learners,
@@ -360,7 +364,7 @@ impl RaftNode {
     ///
     /// Returns [`RaftError`] if final storage flush fails.
     pub async fn shutdown(&self) -> Result<(), RaftError> {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         self.watch_hub.close_all();
         self.apply_notify.notify_waiters();
         self.replicate_notify.notify_waiters();
@@ -378,7 +382,22 @@ impl RaftNode {
         };
         sub.abort_all();
         while sub.join_next().await.is_some() {}
-        self.wal.flush_and_sync()?;
+        let _flush = self.proposal_flush_lock.lock().await;
+        self.proposal_queue.lock().clear();
+        let state = {
+            let mut core = self.core.lock();
+            core.fail_all_waiters(&ChoWireError::Unavailable("node stopping".to_owned()));
+            WalHardState {
+                term: core.current_term,
+                voted_for: core.voted_for,
+                commit_index: core.commit_index,
+            }
+        };
+        self.wal.append_and_sync(&[], Some(state))?;
+        self.apply_committed_entries_once()?;
+        if self.mvcc.applied_position().0 != state.commit_index {
+            return Err(StorageError::Integrity("incomplete Raft checkpoint".to_owned()).into());
+        }
         self.mvcc.flush_durable()?;
         Ok(())
     }
@@ -1203,9 +1222,13 @@ impl RaftNode {
         }
 
         let (tx, rx) = oneshot::channel();
-        self.proposal_queue
-            .lock()
-            .push_back(QueuedProposal { payload, tx });
+        {
+            let mut queue = self.proposal_queue.lock();
+            if *self.shutdown_tx.borrow() {
+                return Err(ChoWireError::Unavailable("node stopping".to_owned()));
+            }
+            queue.push_back(QueuedProposal { payload, tx });
+        }
 
         {
             let _flush_guard = self.proposal_flush_lock.lock().await;
@@ -1646,7 +1669,10 @@ impl RaftNode {
     #[allow(clippy::too_many_lines)]
     fn on_install_snapshot_chunk(&self, req: &SnapshotChunkReq) -> SnapshotChunkResp {
         let mut c = self.core.lock();
-        if req.term < c.current_term {
+        if req.term < c.current_term
+            || req.last_included_index < c.commit_index
+            || req.last_included_term > req.term
+        {
             return SnapshotChunkResp {
                 term: c.current_term,
                 accepted: false,
@@ -1681,6 +1707,7 @@ impl RaftNode {
         };
         if inc.term != req.term
             || inc.last_included_index != req.last_included_index
+            || inc.last_included_term != req.last_included_term
             || inc.buf.len() as u64 != req.offset
         {
             c.incoming_snapshot = None;
@@ -1714,7 +1741,27 @@ impl RaftNode {
                 accepted: false,
             };
         };
-        if self.mvcc.install_snapshot(&snap_data).is_err() {
+        if snap_data.last_included_index != completed.last_included_index
+            || snap_data.last_included_term != completed.last_included_term
+            || self.mvcc.install_snapshot(&snap_data).is_err()
+        {
+            return SnapshotChunkResp {
+                term: cur_term,
+                accepted: false,
+            };
+        }
+        if self
+            .wal
+            .append_and_sync(
+                &[],
+                Some(WalHardState {
+                    term: cur_term,
+                    voted_for,
+                    commit_index: completed.last_included_index,
+                }),
+            )
+            .is_err()
+        {
             return SnapshotChunkResp {
                 term: cur_term,
                 accepted: false,
@@ -1723,14 +1770,6 @@ impl RaftNode {
         self.wal
             .set_compacted_floor(completed.last_included_index, completed.last_included_term);
         let _ = self.wal.purge_segments_up_to(completed.last_included_index);
-        let _ = self.wal.append_and_sync(
-            &[],
-            Some(WalHardState {
-                term: cur_term,
-                voted_for,
-                commit_index: completed.last_included_index,
-            }),
-        );
 
         {
             let mut c2 = self.core.lock();
@@ -1818,13 +1857,25 @@ impl RaftNode {
                 4 * 1024 * 1024,
             )?;
             if batch.is_empty() {
-                return Ok(());
+                return Err(StorageError::Integrity(format!(
+                    "missing committed WAL entry {next_idx} through {commit_idx}"
+                ))
+                .into());
             }
 
             for entry in batch {
                 let cmd: RaftCommand = postcard::from_bytes(&entry.payload)
                     .map_err(|e| RaftError::Wire(ChoWireError::Internal(e.to_string())))?;
                 let outcome = self.apply_single_command(entry.index, entry.term, cmd);
+                if let Err(err) = &outcome {
+                    if matches!(err, ChoWireError::Internal(_)) {
+                        if let Some(tx) = self.core.lock().waiters.remove(&entry.index) {
+                            let _ = tx.send(Err(err.clone()));
+                        }
+                        return Err(err.clone().into());
+                    }
+                    self.mvcc.apply_meta_only(entry.index, entry.term, None)?;
+                }
 
                 let waiter = {
                     let mut c = self.core.lock();

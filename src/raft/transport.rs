@@ -530,8 +530,12 @@ pub fn spawn_peer_server(
                     let node_c = Arc::clone(&node);
                     let mut conn_shutdown = shutdown_rx.clone();
                     conns.spawn(async move {
-                        let Ok(conn) = incoming.await else {
-                            return;
+                        let conn = tokio::select! {
+                            _ = conn_shutdown.changed() => return,
+                            result = incoming => match result {
+                                Ok(conn) => conn,
+                                Err(_) => return,
+                            },
                         };
                         let mut streams = tokio::task::JoinSet::new();
                         loop {
@@ -562,7 +566,6 @@ pub fn spawn_peer_server(
         }
         endpoint.close(0u32.into(), b"shutdown");
         let _ = tokio::time::timeout(Duration::from_millis(200), endpoint.wait_idle()).await;
-        conns.abort_all();
         while conns.join_next().await.is_some() {}
     });
     Ok(handle)

@@ -1,5 +1,4 @@
-//! `cho` binary entry point providing `cho daemon` and `cho ctl` (`status`, `get`, `put`, `del`,
-//! `watch`, `member-list`, `member-add`, `member-promote`, `member-remove`, `snapshot`).
+#![doc = "Cho daemon, local administration and offline storage checks."]
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -10,6 +9,11 @@ use cho::client::ChoClient;
 use cho::proto::{DeleteRangeRequest, PutRequest, RangeRequest, WatchEventKind, prefix_range_end};
 use cho::{ChoDaemonToml, ChoError, ChoNodeHandle};
 use clap::{Args, Parser, Subcommand};
+
+#[path = "cho/notify.rs"]
+mod notify;
+#[path = "cho/storage.rs"]
+mod storage;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -34,12 +38,25 @@ enum TopCommand {
         #[arg(long, default_value = "/etc/cho/cho.toml")]
         config: PathBuf,
     },
-    /// Administrative & KV control client (`status`, `get`, `put`, `del`, `watch`, `member-*`, `snapshot`).
+    #[command(about = "Administrative and KV control client")]
     Ctl(CtlArgs),
+    #[command(
+        subcommand,
+        about = "Check offline release and persistent state compatibility"
+    )]
+    Storage(storage::Action),
 }
 
 #[derive(Debug, Args)]
 struct CtlArgs {
+    #[command(flatten)]
+    connection: Connection,
+    #[command(subcommand)]
+    action: Control,
+}
+
+#[derive(Debug, Args)]
+struct Connection {
     /// Unix Domain Socket path for local zero-copy `postcard` fast-path.
     #[arg(long, default_value = "/run/cho/cho.sock")]
     socket: PathBuf,
@@ -55,9 +72,19 @@ struct CtlArgs {
     /// Client private key PEM file for mTLS connections.
     #[arg(long)]
     key: Option<PathBuf>,
-    /// Control subcommand.
-    #[command(subcommand)]
-    action: CtlAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum Control {
+    #[command(
+        about = "Probe the local socket and optionally verify a restored record and membership"
+    )]
+    Ready {
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+    },
+    #[command(flatten)]
+    Rpc(CtlAction),
 }
 
 #[derive(Debug, Subcommand)]
@@ -151,6 +178,7 @@ async fn main() -> ExitCode {
     let res = match cli.command {
         TopCommand::Daemon { config } => run_daemon(&config).await,
         TopCommand::Ctl(args) => run_ctl(args).await,
+        TopCommand::Storage(action) => action.run(),
     };
 
     match res {
@@ -166,6 +194,7 @@ async fn run_daemon(config_path: &Path) -> Result<(), ChoError> {
     let parsed = ChoDaemonToml::from_toml_path(config_path)?;
     let cfg = parsed.into_node_config()?;
 
+    let supervisor = notify::Supervisor::from_env()?;
     let handle = ChoNodeHandle::start_node(cfg).await?;
     let _ = writeln!(
         io::stderr(),
@@ -174,8 +203,19 @@ async fn run_daemon(config_path: &Path) -> Result<(), ChoError> {
         handle.local_peer_addr(),
         handle.unix_socket_path()
     );
-    wait_for_shutdown_signal().await;
-    handle.shutdown().await
+    let result = if let Some(supervisor) = supervisor {
+        let result = tokio::select! {
+            biased;
+            () = wait_for_shutdown_signal() => Ok(()),
+            outcome = supervisor.monitor(&handle) => outcome,
+        };
+        result.and(supervisor.stopping())
+    } else {
+        wait_for_shutdown_signal().await;
+        Ok(())
+    };
+    handle.shutdown().await?;
+    result
 }
 
 async fn wait_for_shutdown_signal() {
@@ -200,7 +240,7 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn connect_ctl_client(args: &CtlArgs) -> Result<ChoClient, ChoError> {
+async fn connect_ctl_client(args: &Connection) -> Result<ChoClient, ChoError> {
     if args.endpoints.is_empty() {
         Ok(ChoClient::connect_unix(&args.socket).await?)
     } else {
@@ -233,15 +273,26 @@ async fn connect_ctl_client(args: &CtlArgs) -> Result<ChoClient, ChoError> {
 
 #[allow(clippy::too_many_lines)]
 async fn run_ctl(args: CtlArgs) -> Result<(), ChoError> {
-    let client = connect_ctl_client(&args).await?;
+    let action = match args.action {
+        Control::Rpc(action) => action,
+        Control::Ready { checkpoint } => {
+            if !args.connection.endpoints.is_empty() {
+                return Err(ChoError::Config(
+                    "ready requires the local socket".to_owned(),
+                ));
+            }
+            let expected = checkpoint.as_deref().map(storage::read_json).transpose()?;
+            return storage::print_json(
+                &cho::server::probe_local(&args.connection.socket, expected.as_ref()).await?,
+            );
+        }
+    };
+    let client = connect_ctl_client(&args.connection).await?;
     let mut out = io::stdout();
 
-    match args.action {
+    match action {
         CtlAction::Status => {
-            let st = client.status().await?;
-            let json = serde_json::to_string_pretty(&st)
-                .map_err(|e| ChoError::Config(format!("JSON serialize: {e}")))?;
-            writeln!(out, "{json}")?;
+            storage::print_json(&client.status().await?)?;
         }
         CtlAction::Get {
             key,
