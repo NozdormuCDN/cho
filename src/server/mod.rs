@@ -46,15 +46,23 @@ impl ChoNodeHandle {
         let local_grpc_addr = grpc_listener.local_addr()?;
         let local_peer_addr = peer_udp.local_addr()?;
 
-        if config.advertise_client_urls.is_empty() {
-            config
-                .advertise_client_urls
-                .push(format!("https://{local_grpc_addr}"));
-        }
-        if config.advertise_peer_urls.is_empty() {
-            config
-                .advertise_peer_urls
-                .push(format!("quic://{local_peer_addr}"));
+        for (urls, scheme, bound) in [
+            (&mut config.advertise_client_urls, "https", local_grpc_addr),
+            (&mut config.advertise_peer_urls, "quic", local_peer_addr),
+        ] {
+            if urls.is_empty() {
+                urls.push(format!("{scheme}://{bound}"));
+            }
+            for url in urls {
+                let mut parsed =
+                    url::Url::parse(url).map_err(|e| ChoError::Config(e.to_string()))?;
+                if parsed.port() == Some(0) {
+                    parsed.set_port(Some(bound.port())).map_err(|()| {
+                        ChoError::Config(format!("invalid advertised address {url}"))
+                    })?;
+                    *url = parsed.into();
+                }
+            }
         }
 
         for member in &mut config.initial_cluster {

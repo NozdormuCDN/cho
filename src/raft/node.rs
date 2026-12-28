@@ -44,7 +44,6 @@ pub struct RaftNode {
     network: Network,
     pub(super) consensus: Raft<RaftTypes, Machine>,
     pub(super) receiving: tokio::sync::Mutex<()>,
-    membership_change: tokio::sync::Mutex<()>,
     congestion: Arc<ChoCongestionController>,
     proposals: mpsc::Sender<Proposal>,
     queued_bytes: Arc<Semaphore>,
@@ -136,7 +135,6 @@ impl RaftNode {
             shutdown_tx,
             failure: Mutex::default(),
             receiving: tokio::sync::Mutex::default(),
-            membership_change: tokio::sync::Mutex::default(),
             queued_bytes: Arc::new(Semaphore::new(proposal::QUEUE_BYTES)),
             bg_tasks: Mutex::default(),
         });
@@ -329,7 +327,10 @@ impl RaftNode {
     /// Returns the known Raft Leader ID, if any.
     #[must_use]
     pub fn leader_id(&self) -> Option<u64> {
-        self.consensus.metrics().borrow_watched().current_leader
+        self.consensus.as_leader().map_or_else(
+            |hint| hint.leader_node.map(|node| node.id),
+            |_| Some(self.node_id()),
+        )
     }
 
     /// Returns the current Raft election term.
@@ -548,29 +549,23 @@ impl RaftNode {
         if !forward_if_follower {
             return Err(self.not_leader_error());
         }
-        let (id, leader) = self.leader().ok_or_else(|| self.not_leader_error())?;
-        if id == self.cfg.node_id {
-            return Err(self.not_leader_error());
-        }
-        let client = self.network.clone().new_client(id, &leader).await;
+        let leader = self.leader_hint().ok_or_else(|| self.not_leader_error())?;
+        let client = self.network.clone().new_client(leader.id, &leader).await;
         match client.forward(req).await.map_err(unavailable)? {
             ChoFastResponse::Error(e) => Err(e),
             other => Ok(other),
         }
     }
 
-    fn leader(&self) -> Option<(u64, ClusterMember)> {
-        let metrics = self.consensus.metrics();
-        let m = metrics.borrow_watched();
-        let id = m.current_leader?;
-        Some((id, m.membership_config.get_node(&id)?.clone()))
+    fn leader_hint(&self) -> Option<ClusterMember> {
+        self.consensus.as_leader().err()?.leader_node
     }
 
     fn not_leader_error(&self) -> ChoWireError {
-        let leader = self.leader();
+        let leader = self.leader_hint();
         ChoWireError::NotLeader {
-            leader_id: leader.as_ref().map(|v| v.0),
-            leader_client_urls: leader.map(|v| v.1.client_urls).unwrap_or_default(),
+            leader_id: leader.as_ref().map(|m| m.id),
+            leader_client_urls: leader.map(|m| m.client_urls).unwrap_or_default(),
         }
     }
 

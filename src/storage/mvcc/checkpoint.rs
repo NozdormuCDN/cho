@@ -30,7 +30,7 @@ pub(crate) fn read(
         lock,
         format: STORAGE_FORMAT,
         meta: root.meta,
-        members: super::descriptors(&root.members),
+        members: super::descriptors(root.members.membership()),
         kv: row.project(cipher, true)?,
     })
 }

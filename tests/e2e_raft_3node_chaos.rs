@@ -347,24 +347,6 @@ async fn three_node_ha_raft_chaos_leader_kill_rejoin_and_learner_promote() {
     let n4_grpc = reserve_local_port();
     let n4_peer = reserve_local_udp_port();
     let n4_peer_url = format!("quic://{n4_peer}");
-    let n4_cfg = build_ha_node_config(
-        4,
-        tmp.path().join("node-4"),
-        n4_grpc,
-        n4_peer,
-        Vec::new(),
-        true, // join_as_learner = true
-        pki.node_tls.clone(),
-    );
-    // Notice `MemberAdd` assigns a deterministic ID from `peer_urls` unless added explicitly; wait:
-    // let's check! When a node starts with `node_id` in its local config, its `node_id` must match
-    // the ID added to the cluster so `PromoteMember { id }` matches `self.cfg.node_id`!
-    // Let's check what ID `client.member_add(vec![n4_peer_url], true)` computes, OR start `node-4`
-    // using the exact `member.id` returned by `client.member_add(...)` (which is exact real-world
-    // `etcdctl member add --learner` workflow: run `member add --learner` first to get the assigned
-    // `ETCD_INITIAL_CLUSTER` member ID, then start the new `cho` daemon with that `node_id`!).
-    drop(n4_cfg);
-
     let add_resp = client
         .member_add(vec![n4_peer_url.clone()], true)
         .await

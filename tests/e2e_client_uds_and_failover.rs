@@ -392,10 +392,8 @@ async fn cho_daemon_hearthstone_toml_auto_kek_uds_perms_and_sigterm_graceful_flu
     #[cfg(target_os = "linux")]
     let receive = notifications(&mut command);
     let mut child = command
-        .arg("daemon")
-        .arg("--config")
+        .args(["daemon", "--config"])
         .arg(&toml_path)
-        .stderr(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -420,6 +418,13 @@ async fn cho_daemon_hearthstone_toml_auto_kek_uds_perms_and_sigterm_graceful_flu
     // Write a K8s Secret through UDS (encrypted at rest under `SecretsOnly` with the auto-generated KEK),
     // then send `SIGTERM` (`hearthd` PID 1 supervisor stop signal) and verify clean exit `0` + `cho.sock` unlink!
     let client = ChoClient::connect_unix(&run_sock).await.unwrap();
+    let members = client.member_list(true).await.unwrap().members;
+    assert_eq!(members.len(), 1);
+    for url in [&members[0].peer_urls[0], &members[0].client_urls[0]] {
+        let advertised = url::Url::parse(url).unwrap();
+        assert_eq!(advertised.host_str(), Some("127.0.0.1"));
+        assert!(advertised.port().is_some_and(|port| port > 0));
+    }
     client
         .put(PutRequest::new(
             b"/registry/secrets/default/tpm-sealed".to_vec(),

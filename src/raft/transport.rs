@@ -283,7 +283,11 @@ impl PeerClient {
             return Ok(existing);
         }
 
-        let (addr, server_name) = parse_peer_url(base_url)?;
+        let (server_name, port) = peer_address(base_url)?;
+        let addr = tokio::net::lookup_host((server_name.as_str(), port))
+            .await?
+            .next()
+            .ok_or_else(|| RaftError::Transport(format!("no socket addresses for {base_url}")))?;
         let ep = self.get_or_init_endpoint(addr.is_ipv6())?;
         let connecting = ep
             .connect(addr, &server_name)
@@ -307,8 +311,7 @@ impl PeerClient {
     }
 }
 
-/// Parses a `quic://` or `https://` peer URL into `(SocketAddr, server_name)`.
-fn parse_peer_url(base_url: &str) -> Result<(SocketAddr, String), RaftError> {
+pub(super) fn peer_address(base_url: &str) -> Result<(String, u16), RaftError> {
     let parsed = Url::parse(base_url)
         .map_err(|e| RaftError::Transport(format!("invalid peer URL `{base_url}`: {e}")))?;
     match parsed.scheme() {
@@ -323,20 +326,13 @@ fn parse_peer_url(base_url: &str) -> Result<(SocketAddr, String), RaftError> {
         .host_str()
         .ok_or_else(|| RaftError::Transport(format!("peer URL `{base_url}` missing host")))?;
     let port = parsed.port().unwrap_or(2380);
+    if port == 0 {
+        return Err(RaftError::Transport(
+            "peer port must be positive".to_owned(),
+        ));
+    }
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-    let addr: SocketAddr = if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
-        SocketAddr::new(ip, port)
-    } else {
-        use std::net::ToSocketAddrs as _;
-        (clean_host, port)
-            .to_socket_addrs()
-            .map_err(|e| RaftError::Transport(format!("DNS resolve `{clean_host}:{port}`: {e}")))?
-            .next()
-            .ok_or_else(|| {
-                RaftError::Transport(format!("no socket addresses for `{clean_host}:{port}`"))
-            })?
-    };
-    Ok((addr, clean_host.to_owned()))
+    Ok((clean_host.to_ascii_lowercase(), port))
 }
 
 /// Spawns the `:2380` Raft peer native QUIC mTLS server on an already-bound tuned

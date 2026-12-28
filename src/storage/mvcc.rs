@@ -33,11 +33,11 @@ mod transaction_tests;
 pub use cipher::{EncryptMode, ValueCipher};
 pub use key::{decode_composite_key, encode_composite_key};
 
-pub(crate) type Membership =
-    openraft::StoredMembership<super::wal::Term, openraft::Membership<u64, ClusterMember>>;
+pub(crate) type ClusterMembership = openraft::Membership<u64, ClusterMember>;
+pub(crate) type Membership = openraft::StoredMembership<super::wal::Term, ClusterMembership>;
 
 #[cfg(feature = "raft")]
-pub(crate) fn descriptors(membership: &Membership) -> Vec<ClusterMember> {
+pub(crate) fn descriptors(membership: &ClusterMembership) -> Vec<ClusterMember> {
     let voters = membership.voter_ids().collect::<BTreeSet<_>>();
     membership
         .nodes()
@@ -461,7 +461,7 @@ impl MvccEngine {
 
     #[cfg(feature = "raft")]
     pub(crate) fn members(&self) -> Vec<ClusterMember> {
-        descriptors(&self.root.read().members)
+        descriptors(self.root.read().members.membership())
     }
 
     #[doc = "Applies one PUT and publishes its ordered event."]
