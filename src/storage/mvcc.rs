@@ -213,6 +213,24 @@ impl CommittedWatchBatch {
     }
 }
 
+pub(crate) struct PreparedPut {
+    change: Change,
+    prev_kv: Option<KeyValue>,
+}
+
+impl PreparedPut {
+    fn new(
+        root: &Root,
+        req: &PutRequest,
+        revision: u64,
+        cipher: &ValueCipher,
+    ) -> Result<Self, StorageError> {
+        let change = root.prepare_put(req, revision, cipher)?;
+        let prev_kv = change.previous_value(cipher, req.prev_kv)?;
+        Ok(Self { change, prev_kv })
+    }
+}
+
 #[doc = "Single-writer MVCC with copy-on-write radix roots and immutable recovery segments."]
 pub struct MvccEngine {
     root: RwLock<Root>,
@@ -422,10 +440,50 @@ impl MvccEngine {
                 None,
             ));
         }
-        let change = root.prepare_put(req, root.meta.current_revision + 1, &self.cipher)?;
-        let prev_kv = change.previous_value(&self.cipher, req.prev_kv)?;
+        let prepared = PreparedPut::new(&root, req, root.meta.current_revision + 1, &self.cipher)?;
+        self.publish_put(&mut root, index, term, member, prepared)
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) fn prepare_put(
+        &self,
+        req: &PutRequest,
+        revision: u64,
+    ) -> Result<PreparedPut, StorageError> {
+        req.validate()?;
+        let root = self.root.read().clone();
+        PreparedPut::new(&root, req, revision, &self.cipher)
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) fn apply_prepared_put(
+        &self,
+        index: u64,
+        term: u64,
+        member: u64,
+        prepared: PreparedPut,
+    ) -> Result<(PutResponse, Option<CommittedWatchBatch>), StorageError> {
+        let mut root = self.root.write();
+        if index != root.meta.applied_log_index + 1
+            || prepared.change.current.meta.mod_revision != root.meta.current_revision + 1
+        {
+            return Err(StorageError::Integrity(
+                "out-of-order prepared PUT".to_owned(),
+            ));
+        }
+        self.publish_put(&mut root, index, term, member, prepared)
+    }
+
+    fn publish_put(
+        &self,
+        root: &mut Root,
+        index: u64,
+        term: u64,
+        member: u64,
+        PreparedPut { change, prev_kv }: PreparedPut,
+    ) -> Result<(PutResponse, Option<CommittedWatchBatch>), StorageError> {
         root.apply(&change)?;
-        let batch = self.publish(&mut root, index, term, vec![change])?;
+        let batch = self.publish(root, index, term, vec![change])?;
         let header = self.make_header(member, term, root.meta.current_revision);
         Ok((PutResponse { header, prev_kv }, batch))
     }

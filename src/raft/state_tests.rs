@@ -2,7 +2,7 @@ use super::log::{Entry, LogStore, RaftTypes, id};
 use super::state::Machine;
 use super::{AppliedOutcome, RaftCommand};
 use crate::proto::{ChoWireError, PutRequest, PutResponse, ResponseHeader};
-use crate::storage::{MvccConfig, MvccEngine, RegionWal};
+use crate::storage::{EncryptMode, MvccConfig, MvccEngine, RegionWal};
 use openraft::entry::EntryPayload;
 use openraft::testing::log::{ApplicationStoreBuilder, ApplicationSuite, StoreBuilder, Suite};
 use std::{io, sync::Arc};
@@ -20,9 +20,10 @@ impl StoreBuilder<RaftTypes, LogStore, Machine, TempDir> for Builder {
     ) -> Result<(TempDir, LogStore, Machine), openraft::StorageError<RaftTypes>> {
         let dir = tempfile::tempdir().unwrap();
         let wal = RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap();
-        let db = Arc::new(
-            MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap(),
-        );
+        let mut cfg = MvccConfig::new(dir.path().join("db"), 42);
+        cfg.encrypt_mode = EncryptMode::AllValues;
+        cfg.encryption_key = Some([9; 32]);
+        let db = Arc::new(MvccEngine::open(cfg, Arc::default()).unwrap());
         let sm = Machine::open(1, db, 16).unwrap();
         Ok((dir, LogStore::open(Arc::new(wal)).unwrap(), sm))
     }
@@ -41,7 +42,7 @@ impl ApplicationStoreBuilder<RaftTypes, LogStore, Machine, TempDir> for Builder 
                 payload: EntryPayload::Normal(if i == 3 {
                     RaftCommand::LeaseRevoke { id: 12 }
                 } else {
-                    RaftCommand::Put(PutRequest::new(vec![0, i], vec![i]))
+                    RaftCommand::Put(PutRequest::new(vec![0, i], vec![i; 131_072]))
                 }),
             })
             .collect()
@@ -72,7 +73,7 @@ impl ApplicationStoreBuilder<RaftTypes, LogStore, Machine, TempDir> for Builder 
             (0..8)
                 .filter(|i| *i != 3)
                 .enumerate()
-                .map(|(seq, i)| (vec![0, i], vec![i], seq as u64 + 2))
+                .map(|(seq, i)| (vec![0, i], vec![i; 131_072], seq as u64 + 2))
                 .collect(),
         )
     }
@@ -97,7 +98,7 @@ async fn upstream_storage_suite() {
     Suite::test_all(Builder).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upstream_application_suite() {
     ApplicationSuite::test_all(&Builder).await.unwrap();
 }
@@ -106,7 +107,6 @@ async fn upstream_application_suite() {
 async fn joint_membership_and_lease_grants_survive_a_pinned_image_and_restart() {
     use super::state::Image;
     use crate::proto::ClusterMember;
-    use crate::storage::EncryptMode;
     use futures_util::stream;
     use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
     use std::collections::{BTreeMap, BTreeSet};
@@ -186,4 +186,116 @@ async fn joint_membership_and_lease_grants_survive_a_pinned_image_and_restart() 
     assert_eq!(recovered.applied_state().await.unwrap(), expected);
     assert_eq!(recovered.mvcc.export_snapshot().unwrap(), snapshot);
     assert_eq!(recovered.leases.lock().timers[&8].grant_index, 2);
+}
+
+#[tokio::test]
+async fn prepared_puts_publish_only_a_contiguous_prefix() {
+    let (_dir, _log, sm) = Builder.build().await.unwrap();
+    let db = &sm.mvcc;
+    let first = PutRequest::new(vec![0, 1], vec![1; 131_072]);
+    let second = PutRequest::new(vec![0, 2], vec![2; 131_072]);
+    let later = db.prepare_put(&second, 3).unwrap();
+    let earlier = db.prepare_put(&first, 2).unwrap();
+    assert!(db.apply_prepared_put(2, 1, 1, later).is_err());
+    assert_eq!(db.current_revision(), 1);
+    assert_eq!(db.flush_durable().unwrap(), 0);
+    let later = db.prepare_put(&second, 3).unwrap();
+    let (response, change) = db.apply_prepared_put(1, 1, 1, earlier).unwrap();
+    assert_eq!(response.header.revision, 2);
+    assert_eq!(change.unwrap().revision, 2);
+    drop(later);
+    let snapshot = db.export_snapshot().unwrap();
+    assert_eq!(snapshot.current_revision, 2);
+    assert_eq!(snapshot.last_included_index, 1);
+    assert_eq!(snapshot.key_versions.len(), 1);
+    assert_eq!(snapshot.key_versions[0].key, first.key);
+}
+
+#[tokio::test]
+async fn ordered_apply_matches_serial_across_conflicts_and_restart() {
+    use crate::proto::{
+        CompareOp, DeleteRangeRequest, TxnCompare, TxnOp, TxnRequest, WatchCreateRequest,
+    };
+    use futures_util::stream;
+    use openraft::storage::RaftStateMachine;
+    let dir = tempfile::tempdir().unwrap();
+    let put = |key: u8, value: u8| PutRequest {
+        prev_kv: true,
+        ..PutRequest::new(vec![key], vec![value; 131_072])
+    };
+    let mut commands = vec![
+        RaftCommand::LeaseGrant { id: 8, ttl: 90 },
+        RaftCommand::Put(PutRequest {
+            lease: 8,
+            ..put(1, 1)
+        }),
+    ];
+    commands.extend((1..=6).map(|key| RaftCommand::Put(put(key, 2))));
+    commands.extend([
+        RaftCommand::Put(put(2, 3)),
+        RaftCommand::Put(put(3, 4)),
+        RaftCommand::Put(PutRequest {
+            lease: 7,
+            ..put(6, 3)
+        }),
+        RaftCommand::Txn(TxnRequest {
+            compares: vec![TxnCompare::version(vec![2], CompareOp::Equal, 2)],
+            success: vec![TxnOp::Txn(TxnRequest {
+                success: vec![TxnOp::Put(put(1, 5)), TxnOp::Put(put(2, 6))],
+                ..TxnRequest::default()
+            })],
+            ..TxnRequest::default()
+        }),
+        RaftCommand::DeleteRange(DeleteRangeRequest {
+            key: vec![1],
+            range_end: vec![5],
+            prev_kv: true,
+        }),
+        RaftCommand::LeaseRevoke { id: 8 },
+        RaftCommand::Put(put(4, 7)),
+        RaftCommand::Put(put(1, 8)),
+    ]);
+    let mut oracle = None;
+    for workers in [1, 2, 4] {
+        let mut cfg = MvccConfig::new(dir.path().join(workers.to_string()), 42);
+        cfg.encrypt_mode = EncryptMode::AllValues;
+        cfg.encryption_key = Some([3; 32]);
+        let db = MvccEngine::open(cfg.clone(), Arc::default()).unwrap();
+        let mut machine = Machine::open(1, Arc::new(db), 2).unwrap();
+        machine.workers = workers;
+        let entries = commands.iter().enumerate().map(|(i, cmd)| {
+            Ok((
+                Entry {
+                    log_id: id(2, i as u64),
+                    payload: EntryPayload::Normal(cmd.clone()),
+                },
+                None,
+            ))
+        });
+        machine.apply(stream::iter(entries)).await.unwrap();
+        let snap = machine.mvcc.export_snapshot().unwrap();
+        assert_eq!(snap.last_included_index, commands.len() as u64);
+        assert_eq!(snap.current_revision, 14);
+        machine.mvcc.flush_durable().unwrap();
+        drop(machine);
+        let db = MvccEngine::open(cfg, Arc::default()).unwrap();
+        assert_eq!(db.export_snapshot().unwrap(), snap);
+        let request = WatchCreateRequest {
+            key: vec![0],
+            range_end: vec![0],
+            prev_kv: true,
+            ..Default::default()
+        };
+        let events: Vec<_> = db
+            .changes_in_revision_range(2, 14)
+            .unwrap()
+            .iter()
+            .map(|batch| batch.events(db.cipher(), &request).unwrap())
+            .collect();
+        assert_eq!(events[1][0].prev_kv.as_ref().unwrap().lease, 8);
+        assert_eq!(events[9].len(), 2);
+        assert_eq!(events[10].len(), 4);
+        let observed = (snap, events);
+        assert_eq!(&observed, oracle.get_or_insert_with(|| observed.clone()));
+    }
 }
