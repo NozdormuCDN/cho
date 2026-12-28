@@ -145,6 +145,112 @@ mod tests {
     }
 
     #[test]
+    fn cache_admission_invalidates_only_superseded_versions() {
+        let cache = ShardedS3Fifo::new(1, 512, 10);
+        let mut kv = KeyValue {
+            key: vec![1],
+            mod_revision: 3,
+            value: vec![7; 510],
+            ..KeyValue::default()
+        };
+        cache.put(&kv);
+        assert_eq!(cache.stats().bytes_used, 511);
+        kv.value.push(9);
+        cache.put(&kv);
+        assert_eq!(cache.get(&kv.key), Some(kv.clone()));
+        let mut large = kv.clone();
+        large.value.push(8);
+        large.mod_revision = 2;
+        cache.put(&large);
+        assert_eq!(cache.get(&kv.key), Some(kv));
+        large.mod_revision = 4;
+        cache.put(&large);
+        assert!(cache.get(&large.key).is_none());
+        let stats = cache.stats();
+        assert_eq!(
+            stats.entries + stats.bytes_used + stats.small_entries + stats.main_entries,
+            0
+        );
+        assert_eq!(stats.zeroized_evictions, 2);
+    }
+
+    #[test]
+    fn cache_late_fill_cannot_resurrect_invalidated_data() {
+        use std::sync::Barrier;
+
+        let cache = ShardedS3Fifo::new(1, 512, 10);
+        let old = KeyValue {
+            key: vec![3],
+            mod_revision: 2,
+            value: vec![42],
+            ..KeyValue::default()
+        };
+        for action in ["delete", "snapshot", "oversize"] {
+            let barrier = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (cached, generation) = cache.lookup(&old.key);
+                    barrier.wait();
+                    barrier.wait();
+                    assert!(cached.is_none());
+                    cache.fill(&old, generation);
+                });
+                barrier.wait();
+                match action {
+                    "delete" => cache.invalidate(&old.key),
+                    "snapshot" => cache.clear(),
+                    _ => cache.put(&KeyValue {
+                        mod_revision: 3,
+                        value: vec![1; 512],
+                        ..old.clone()
+                    }),
+                }
+                barrier.wait();
+            });
+            assert!(cache.get(&old.key).is_none());
+        }
+        let (_, generation) = cache.lookup(&old.key);
+        cache.fill(&old, generation);
+        assert_eq!(cache.get(&old.key), Some(old));
+    }
+
+    #[test]
+    fn cache_oversized_overwrites_are_visible_after_put_and_txn() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MvccConfig::new(dir.path().join("values.redb"), 42);
+        cfg.l1_max_bytes = 65536;
+        let db = RedbMvccEngine::open(cfg, Arc::default()).unwrap();
+        let key = b"/device";
+        let get = RangeRequest::point(key.to_vec());
+        for txn in [false, true] {
+            let small = PutRequest::new(key.to_vec(), b"small".to_vec());
+            db.apply_put(0, 1, 1, &small).unwrap();
+            assert_eq!(db.range(&get, 1, 1).unwrap().kvs[0].value, small.value);
+            let big = PutRequest::new(key.to_vec(), vec![42; 8192]);
+            let ack = if txn {
+                let req = TxnRequest {
+                    success: vec![TxnOp::Put(big.clone())],
+                    ..TxnRequest::default()
+                };
+                db.apply_txn(0, 1, 1, &req).unwrap().0.header
+            } else {
+                db.apply_put(0, 1, 1, &big).unwrap().0.header
+            };
+            db.apply_put(0, 1, 1, &PutRequest::new(b"other".to_vec(), vec![9]))
+                .unwrap();
+            let latest = db.range(&get, 1, 1).unwrap();
+            assert_eq!(latest.kvs[0].mod_revision, ack.revision);
+            assert_eq!(latest.kvs[0].value, big.value);
+            assert!(db.cache().get(key).is_none());
+            db.apply_put(0, 1, 1, &small).unwrap();
+            assert_eq!(db.range(&get, 1, 1).unwrap().kvs[0].value, small.value);
+            db.apply_delete_range(0, 1, 1, &DeleteRangeRequest::point(key.to_vec()))
+                .unwrap();
+            assert_eq!(db.range(&get, 1, 1).unwrap().count, 0);
+        }
+    }
+
+    #[test]
     fn s3fifo_resists_full_table_scan_pollution_and_zeroizes_evictions() {
         // Single shard with 20 entry capacity => Small target = 2 entries (10%), Main = 18 entries (90%).
         let cache = ShardedS3Fifo::new(1, 64 * 1024, 20);

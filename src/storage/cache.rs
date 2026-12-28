@@ -58,6 +58,7 @@ impl Slot {
 
 #[derive(Debug)]
 struct S3FifoShard {
+    generation: u64,
     slots: Vec<Slot>,
     free_list: Vec<u32>,
     index: HashMap<Vec<u8>, u32>,
@@ -77,6 +78,7 @@ impl S3FifoShard {
     fn new(max_bytes: usize, max_entries: usize) -> Self {
         let cap_entries = max_entries.max(4);
         Self {
+            generation: 0,
             slots: Vec::new(),
             free_list: Vec::new(),
             index: HashMap::new(),
@@ -198,10 +200,14 @@ impl ShardedS3Fifo {
     /// write lock.
     #[must_use]
     pub fn get(&self, key: &[u8]) -> Option<KeyValue> {
+        self.lookup(key).0
+    }
+
+    pub(super) fn lookup(&self, key: &[u8]) -> (Option<KeyValue>, u64) {
         let shard = self.shards[self.shard_index(key)].read();
         let Some(&idx) = shard.index.get(key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
+            return (None, shard.generation);
         };
         let slot = &shard.slots[idx as usize];
         let mut cur = slot.freq.load(Ordering::Relaxed);
@@ -217,14 +223,15 @@ impl ShardedS3Fifo {
             }
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(KeyValue {
+        let value = KeyValue {
             key: slot.key.clone(),
             create_revision: slot.create_revision,
             mod_revision: slot.mod_revision,
             version: slot.version,
             value: (*slot.value).clone(),
             lease: slot.lease,
-        })
+        };
+        (Some(value), shard.generation)
     }
 
     /// Inserts or updates a decrypted [`KeyValue`] in the arena.
@@ -233,18 +240,30 @@ impl ShardedS3Fifo {
     ///   (explicitly zeroizing the superseded value buffer).
     /// - Keys present in `Ghost` enter `Main` directly; fresh keys enter `Small`.
     pub fn put(&self, kv: &KeyValue) {
-        let weight = kv.key.len().saturating_add(kv.value.len()).max(1);
         let mut shard = self.shards[self.shard_index(&kv.key)].write();
+        shard.generation = shard.generation.wrapping_add(1);
+        self.insert(&mut shard, kv);
+    }
 
-        if weight > shard.max_bytes {
+    pub(super) fn fill(&self, kv: &KeyValue, generation: u64) {
+        let mut shard = self.shards[self.shard_index(&kv.key)].write();
+        if shard.generation == generation && !shard.index.contains_key(&kv.key) {
+            self.insert(&mut shard, kv);
+        }
+    }
+
+    fn insert(&self, shard: &mut S3FifoShard, kv: &KeyValue) {
+        let weight = kv.key.len().saturating_add(kv.value.len()).max(1);
+        let resident = shard.index.get(&kv.key).copied();
+        if resident.is_some_and(|idx| kv.mod_revision < shard.slots[idx as usize].mod_revision) {
             return;
         }
-
-        if let Some(&idx) = shard.index.get(&kv.key) {
+        if weight > shard.max_bytes {
+            self.remove(shard, &kv.key);
+            return;
+        }
+        if let Some(idx) = resident {
             let slot = &mut shard.slots[idx as usize];
-            if kv.mod_revision < slot.mod_revision {
-                return;
-            }
             let old_weight = slot.weight;
             let queue = slot.queue;
             slot.value.zeroize();
@@ -268,7 +287,7 @@ impl ShardedS3Fifo {
                 QueueKind::Empty => {}
             }
             self.zeroized_evictions.fetch_add(1, Ordering::Relaxed);
-            self.evict_until_within_budget(&mut shard);
+            self.evict_until_within_budget(shard);
             return;
         }
 
@@ -306,13 +325,18 @@ impl ShardedS3Fifo {
             QueueKind::Empty => {}
         }
 
-        self.evict_until_within_budget(&mut shard);
+        self.evict_until_within_budget(shard);
     }
 
     /// Invalidates `key` from L1 (e.g. on `DeleteRange` or `ExpireLease`), explicitly zeroizing
     /// its plaintext buffer.
     pub fn invalidate(&self, key: &[u8]) {
         let mut shard = self.shards[self.shard_index(key)].write();
+        shard.generation = shard.generation.wrapping_add(1);
+        self.remove(&mut shard, key);
+    }
+
+    fn remove(&self, shard: &mut S3FifoShard, key: &[u8]) {
         let Some(idx) = shard.index.remove(key) else {
             return;
         };
@@ -339,6 +363,7 @@ impl ShardedS3Fifo {
     pub fn clear(&self) {
         for lock in &self.shards {
             let mut shard = lock.write();
+            shard.generation = shard.generation.wrapping_add(1);
             let evicted = shard.entry_count as u64;
             for slot in &mut shard.slots {
                 if slot.queue != QueueKind::Empty {
