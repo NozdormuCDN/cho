@@ -315,7 +315,7 @@ async fn run_ctl(args: CtlArgs) -> Result<(), ChoError> {
                     revision: rev,
                     serializable: false,
                     keys_only,
-                    count_only: false,
+                    ..RangeRequest::default()
                 })
                 .await?;
             for kv in resp.kvs {

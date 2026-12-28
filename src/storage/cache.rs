@@ -481,34 +481,19 @@ impl ShardedS3Fifo {
 /// Coalescing key identifying concurrent identical read-only range scans.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RangeFlightKey {
-    /// Start key.
-    pub key: Vec<u8>,
-    /// Range end bound.
-    pub range_end: Vec<u8>,
-    /// Effective snapshot revision.
+    #[doc = "All data selection, ordering and projection options."]
+    pub request: RangeRequest,
+    #[doc = "Head revision of the pinned storage snapshot."]
     pub revision: u64,
-    #[doc = "Historical revision requested by the caller, zero for latest."]
-    pub requested_revision: u64,
-    /// Pagination limit.
-    pub limit: u64,
-    /// Keys-only flag.
-    pub keys_only: bool,
-    /// Count-only flag.
-    pub count_only: bool,
 }
 
 impl RangeFlightKey {
-    /// Builds a [`RangeFlightKey`] from a [`RangeRequest`] resolved at `effective_revision`.
+    #[doc = "Identifies a query at a pinned snapshot revision."]
     #[must_use]
-    pub fn from_request(req: &RangeRequest, effective_revision: u64) -> Self {
+    pub fn from_request(req: &RangeRequest, revision: u64) -> Self {
         Self {
-            key: req.key.clone(),
-            range_end: req.range_end.clone(),
-            revision: effective_revision,
-            requested_revision: req.revision,
-            limit: req.limit,
-            keys_only: req.keys_only,
-            count_only: req.count_only,
+            request: req.clone(),
+            revision,
         }
     }
 }

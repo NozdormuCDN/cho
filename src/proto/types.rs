@@ -133,7 +133,7 @@ pub fn key_in_range(key: &[u8], start: &[u8], range_end: &[u8]) -> bool {
 }
 
 /// `etcdserverpb.RangeRequest`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct RangeRequest {
     /// Start key (or exact key when `range_end` is empty).
     pub key: Vec<u8>,
@@ -149,6 +149,55 @@ pub struct RangeRequest {
     pub keys_only: bool,
     /// If `true`, returns only the matching key `count` without populating `kvs`.
     pub count_only: bool,
+    #[doc = "Ordering and revision filters for the visible key set."]
+    pub options: RangeOptions,
+}
+
+#[doc = "Range ordering, matching the etcd v3 `SortOrder` values."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SortOrder {
+    #[doc = "Use the default order for this target."]
+    #[default]
+    None,
+    #[doc = "Ascending order."]
+    Ascend,
+    #[doc = "Descending order."]
+    Descend,
+}
+
+#[doc = "Visible record attribute used for ordering."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SortTarget {
+    #[doc = "Binary key."]
+    #[default]
+    Key,
+    #[doc = "Key version."]
+    Version,
+    #[doc = "Creation revision."]
+    Create,
+    #[doc = "Last modification revision."]
+    Mod,
+    #[doc = "Plaintext value."]
+    Value,
+}
+
+#[doc = "Range selection, with zero denoting an unbounded revision."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RangeOptions {
+    #[doc = "Sort direction."]
+    pub order: SortOrder,
+    #[doc = "Sort attribute."]
+    pub target: SortTarget,
+    #[doc = "Inclusive modification revision lower bound."]
+    pub min_mod_revision: i64,
+    #[doc = "Inclusive modification revision upper bound."]
+    pub max_mod_revision: i64,
+    #[doc = "Inclusive creation revision lower bound."]
+    pub min_create_revision: i64,
+    #[doc = "Inclusive creation revision upper bound."]
+    pub max_create_revision: i64,
 }
 
 impl RangeRequest {
@@ -282,6 +331,8 @@ pub enum CompareTarget {
     Mod,
     /// Compare [`KeyValue::value`] bytes (false when key does not exist, except `NotEqual` only on existing keys per etcd rules).
     Value,
+    #[doc = "Compare the signed lease ID, with zero for an absent attachment."]
+    Lease,
 }
 
 /// Relational operator for [`TxnCompare`].
@@ -316,6 +367,18 @@ pub struct TxnCompare {
 }
 
 impl TxnCompare {
+    #[doc = "Compare a key's lease ID against a signed etcd lease identifier."]
+    #[must_use]
+    pub fn lease(key: impl Into<Vec<u8>>, op: CompareOp, id: i64) -> Self {
+        Self {
+            key: key.into(),
+            target: CompareTarget::Lease,
+            op,
+            int_value: id.cast_unsigned(),
+            ..Self::default()
+        }
+    }
+
     /// Compares a key's `version` against `version` (`0` checks non-existence).
     #[must_use]
     pub fn version(key: impl Into<Vec<u8>>, op: CompareOp, version: u64) -> Self {

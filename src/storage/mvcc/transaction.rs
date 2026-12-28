@@ -3,12 +3,50 @@ use super::{
     RedbMvccEngine, StorageError, StoredRevEvent,
 };
 use crate::proto::{
-    CompareOp, CompareTarget, DeleteRangeRequest, DeleteRangeResponse, KeyValue, PutResponse,
-    RangeRequest, ResponseHeader, TxnCompare, TxnOp, TxnOpResponse, TxnRequest, TxnResponse,
-    WatchEvent, WatchEventKind, key_in_range,
+    CompareOp, CompareTarget, DeleteRangeRequest, DeleteRangeResponse, KeyValue, PutRequest,
+    PutResponse, RangeRequest, ResponseHeader, TxnCompare, TxnOp, TxnOpResponse, TxnRequest,
+    TxnResponse, WatchEvent, WatchEventKind, key_in_range,
 };
 use redb::WriteTransaction;
 use std::collections::BTreeSet;
+
+fn validate_key(key: &[u8]) -> Result<(), StorageError> {
+    if key.is_empty() {
+        return Err(StorageError::InvalidArgument(
+            "etcdserver: key is not provided".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+impl RangeRequest {
+    pub(crate) fn validate(&self) -> Result<(), StorageError> {
+        validate_key(&self.key)
+    }
+}
+
+impl DeleteRangeRequest {
+    pub(crate) fn validate(&self) -> Result<(), StorageError> {
+        validate_key(&self.key)
+    }
+}
+
+impl PutRequest {
+    pub(crate) fn validate(&self) -> Result<(), StorageError> {
+        validate_key(&self.key)?;
+        if self.ignore_value && !self.value.is_empty() {
+            return Err(StorageError::InvalidArgument(
+                "etcdserver: value is provided".to_owned(),
+            ));
+        }
+        if self.ignore_lease && self.lease != 0 {
+            return Err(StorageError::InvalidArgument(
+                "etcdserver: lease is provided".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Writes<'a> {
@@ -35,12 +73,14 @@ impl<'a> Writes<'a> {
         for op in ops {
             match op {
                 TxnOp::Put(put) => {
+                    put.validate()?;
                     if writes.conflicts(&put.key) {
                         return Err(duplicate());
                     }
                     writes.puts.insert(&put.key);
                 }
                 TxnOp::DeleteRange(delete) => {
+                    delete.validate()?;
                     if writes
                         .puts
                         .iter()
@@ -60,7 +100,7 @@ impl<'a> Writes<'a> {
                     writes.puts.extend(child.puts);
                     writes.deletes.extend(child.deletes);
                 }
-                TxnOp::Range(_) => {}
+                TxnOp::Range(range) => range.validate()?,
             }
         }
         Ok(writes)
@@ -83,6 +123,9 @@ impl TxnRequest {
                 "etcdserver: too many operations in txn request".to_owned(),
             ));
         }
+        for cmp in &self.compares {
+            validate_key(&cmp.key)?;
+        }
         let mut writes = Writes::branch(&self.success, budget - count, depth)?;
         let other = Writes::branch(&self.failure, budget - count, depth)?;
         writes.puts.extend(other.puts);
@@ -92,11 +135,16 @@ impl TxnRequest {
 
     #[cfg(feature = "raft")]
     pub(crate) fn requires_resolution(&self) -> bool {
-        self.success.iter().chain(&self.failure).any(|op| match op {
-            TxnOp::Txn(_) => true,
-            TxnOp::Range(req) => req.revision != 0,
-            _ => false,
-        })
+        self.compares
+            .iter()
+            .any(|cmp| cmp.target == CompareTarget::Lease)
+            || self.success.iter().chain(&self.failure).any(|op| match op {
+                TxnOp::Txn(_) => true,
+                TxnOp::Range(req) => {
+                    req.revision != 0 || req.options != crate::proto::RangeOptions::default()
+                }
+                _ => false,
+            })
     }
 }
 
@@ -357,7 +405,7 @@ impl RedbMvccEngine {
                     revision: visible_rev,
                     serializable: true,
                     keys_only: cmp.target != CompareTarget::Value,
-                    count_only: false,
+                    ..RangeRequest::default()
                 };
                 let range_resp = self.scan_table_at_revision(
                     &tbl,
@@ -397,6 +445,11 @@ fn eval_single_compare(cmp: &TxnCompare, kv: Option<&KeyValue>) -> bool {
             let lhs = kv.map_or(0, |k| k.mod_revision);
             compare_ord(&lhs, &cmp.int_value, cmp.op)
         }
+        CompareTarget::Lease => compare_ord(
+            &kv.map_or(0, |k| k.lease),
+            &cmp.int_value.cast_signed(),
+            cmp.op,
+        ),
         CompareTarget::Value => {
             let Some(k) = kv else {
                 return false;

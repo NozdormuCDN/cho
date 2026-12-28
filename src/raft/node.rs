@@ -794,6 +794,7 @@ impl RaftNode {
         self: &Arc<Self>,
         req: RangeRequest,
     ) -> Result<RangeResponse, ChoWireError> {
+        req.validate().map_err(|err| err.to_wire_error())?;
         if !req.serializable {
             let read_idx = self.confirm_read_index().await?;
             self.wait_applied(read_idx).await?;

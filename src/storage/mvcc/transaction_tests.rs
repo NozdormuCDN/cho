@@ -151,6 +151,61 @@ fn transaction_rejects_intersecting_writes_only_on_shared_paths() {
 }
 
 #[test]
+fn transaction_checks_untaken_inputs_and_duplicate_compaction() {
+    let dir = tempdir().unwrap();
+    let db =
+        RedbMvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
+    for invalid in [
+        TxnOp::Put(PutRequest {
+            ignore_value: true,
+            ..PutRequest::new(vec![1], vec![2])
+        }),
+        TxnOp::Put(PutRequest {
+            ignore_lease: true,
+            lease: 7,
+            key: vec![1],
+            ..PutRequest::default()
+        }),
+        TxnOp::Range(RangeRequest::default()),
+        TxnOp::DeleteRange(DeleteRangeRequest::default()),
+        put(b""),
+    ] {
+        let req = TxnRequest {
+            failure: vec![invalid],
+            ..transaction(vec![put(b"k")])
+        };
+        assert!(matches!(
+            db.apply_txn(1, 1, 1, &req),
+            Err(StorageError::InvalidArgument(_))
+        ));
+    }
+    db.apply_txn(1, 1, 1, &transaction(vec![put(b"k")]))
+        .unwrap();
+    let req = CompactRequest {
+        revision: 2,
+        physical: true,
+    };
+    db.apply_compact(2, 1, 1, &req).unwrap();
+    assert!(matches!(
+        db.apply_compact(3, 1, 1, &req),
+        Err(StorageError::Compacted { .. })
+    ));
+    assert_eq!(
+        db.range(
+            &RangeRequest {
+                revision: 2,
+                ..RangeRequest::point(b"k".to_vec())
+            },
+            1,
+            1
+        )
+        .unwrap()
+        .count,
+        1
+    );
+}
+
+#[test]
 fn transaction_compares_use_the_pre_transaction_snapshot() {
     let dir = tempdir().unwrap();
     let db =

@@ -20,11 +20,17 @@ impl RaftNode {
             }
             core.current_term
         };
-        if let RaftCommand::Txn(req) = &cmd {
-            req.validate().map_err(|err| err.to_wire_error())?;
-            if req.requires_resolution() {
-                return self.propose_resolved_txn(req, term).await;
-            }
+        match &cmd {
+            RaftCommand::Put(req) => req.validate(),
+            RaftCommand::DeleteRange(req) => req.validate(),
+            RaftCommand::Txn(req) => req.validate(),
+            _ => Ok(()),
+        }
+        .map_err(|err| err.to_wire_error())?;
+        if let RaftCommand::Txn(req) = &cmd
+            && req.requires_resolution()
+        {
+            return self.propose_resolved_txn(req, term).await;
         }
         let payload =
             postcard::to_stdvec(&cmd).map_err(|err| ChoWireError::Internal(err.to_string()))?;

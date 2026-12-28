@@ -4,6 +4,7 @@
 pub mod etcd_wire;
 pub mod fast_rpc;
 pub mod grpc;
+mod native;
 pub mod types;
 
 pub use types::{
@@ -13,9 +14,10 @@ pub use types::{
     LeaseRevokeResponse, LeaseTimeToLiveRequest, LeaseTimeToLiveResponse, MaintenanceStatus,
     MemberAddRequest, MemberAddResponse, MemberListRequest, MemberListResponse,
     MemberPromoteRequest, MemberPromoteResponse, MemberRemoveRequest, MemberRemoveResponse,
-    PutRequest, PutResponse, RangeRequest, RangeResponse, ResponseHeader, SnapshotChunk,
-    TxnCompare, TxnOp, TxnOpResponse, TxnRequest, TxnResponse, WatchCreateRequest, WatchEvent,
-    WatchEventKind, WatchRequest, WatchStreamItem, key_in_range, prefix_range_end,
+    PutRequest, PutResponse, RangeOptions, RangeRequest, RangeResponse, ResponseHeader,
+    SnapshotChunk, SortOrder, SortTarget, TxnCompare, TxnOp, TxnOpResponse, TxnRequest,
+    TxnResponse, WatchCreateRequest, WatchEvent, WatchEventKind, WatchRequest, WatchStreamItem,
+    key_in_range, prefix_range_end,
 };
 
 #[cfg(test)]
@@ -30,6 +32,46 @@ mod tests {
         decode_unary_grpc_message, encode_grpc_message, percent_decode_grpc_message,
         percent_encode_grpc_message,
     };
+
+    #[test]
+    fn etcd_query_options_survive_forwarding_and_old_postcard_stays_readable() {
+        let old = [1, b'k', 0, 1, 0, 0, 0, 1];
+        let plain: RangeRequest = postcard::from_bytes(&old).unwrap();
+        assert_eq!(postcard::to_stdvec(&plain).unwrap(), old);
+        let query = [
+            10, 1, b'k', 18, 1, 0, 24, 1, 40, 2, 48, 4, 64, 1, 80, 2, 88, 5, 96, 1, 104, 3,
+        ];
+        let req = RangeRequest::decode_proto(&query).unwrap();
+        assert_eq!(req.to_proto_bytes(), query);
+        let fast = ChoFastRequest::Txn(TxnRequest {
+            success: vec![TxnOp::Range(req)],
+            failure: vec![TxnOp::Range(plain)],
+            ..TxnRequest::default()
+        });
+        let bytes = postcard::to_stdvec(&fast).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<ChoFastRequest>(&bytes).unwrap(),
+            fast
+        );
+        for unknown in [[40, 3], [48, 5]] {
+            assert!(RangeRequest::decode_proto(&unknown).is_err());
+        }
+    }
+
+    #[test]
+    fn etcd_signed_revisions_and_lease_targets_round_trip() {
+        let mut negative = vec![32];
+        crate::proto::etcd_wire::encode_varint(u64::MAX, &mut negative);
+        assert_eq!(RangeRequest::decode_proto(&negative).unwrap().revision, 0);
+        for lease in [0, 7, u64::MAX] {
+            let mut bytes = vec![16, 4, 26, 1, b'k', 64];
+            crate::proto::etcd_wire::encode_varint(lease, &mut bytes);
+            assert_eq!(
+                TxnCompare::decode_proto(&bytes).unwrap().to_proto_bytes(),
+                bytes
+            );
+        }
+    }
 
     #[test]
     fn prefix_range_end_matches_etcd_semantics() {

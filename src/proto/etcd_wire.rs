@@ -8,8 +8,9 @@ use crate::proto::types::{
     LeaseTimeToLiveResponse, MaintenanceStatus, MemberAddRequest, MemberAddResponse,
     MemberListRequest, MemberListResponse, MemberPromoteRequest, MemberPromoteResponse,
     MemberRemoveRequest, MemberRemoveResponse, PutRequest, PutResponse, RangeRequest,
-    RangeResponse, ResponseHeader, SnapshotChunk, TxnCompare, TxnOp, TxnOpResponse, TxnRequest,
-    TxnResponse, WatchCreateRequest, WatchEvent, WatchEventKind, WatchRequest, WatchStreamItem,
+    RangeResponse, ResponseHeader, SnapshotChunk, SortOrder, SortTarget, TxnCompare, TxnOp,
+    TxnOpResponse, TxnRequest, TxnResponse, WatchCreateRequest, WatchEvent, WatchEventKind,
+    WatchRequest, WatchStreamItem,
 };
 
 const WIRE_VARINT: u8 = 0;
@@ -38,6 +39,9 @@ pub enum ProtoError {
     /// Nested transaction depth exceeded [`MAX_PROTO_DEPTH`].
     #[error("protobuf nesting depth exceeded maximum ({MAX_PROTO_DEPTH})")]
     RecursionLimitExceeded,
+    #[doc = "A numeric option is outside the defined enum."]
+    #[error("unknown {0} value {1}")]
+    InvalidOption(&'static str, u64),
     /// Missing required `oneof` variant in request/response wrapper.
     #[error("missing required protobuf oneof field: {0}")]
     MissingOneof(&'static str),
@@ -327,9 +331,15 @@ impl ProtoMessage for RangeRequest {
         encode_bytes_if_nonempty(2, &self.range_end, out);
         encode_u64_if_nonzero(3, self.limit, out);
         encode_u64_if_nonzero(4, self.revision, out);
+        encode_u64_if_nonzero(5, self.options.order as u64, out);
+        encode_u64_if_nonzero(6, self.options.target as u64, out);
         encode_bool_if_true(7, self.serializable, out);
         encode_bool_if_true(8, self.keys_only, out);
         encode_bool_if_true(9, self.count_only, out);
+        encode_i64_if_nonzero(10, self.options.min_mod_revision, out);
+        encode_i64_if_nonzero(11, self.options.max_mod_revision, out);
+        encode_i64_if_nonzero(12, self.options.min_create_revision, out);
+        encode_i64_if_nonzero(13, self.options.max_create_revision, out);
     }
 
     fn decode_proto(buf: &[u8]) -> Result<Self, ProtoError> {
@@ -348,11 +358,47 @@ impl ProtoMessage for RangeRequest {
                 }
                 3 => {
                     expect_wire(wt, WIRE_VARINT)?;
-                    msg.limit = decode_varint(buf, &mut pos)?;
+                    msg.limit = decode_varint(buf, &mut pos)?
+                        .cast_signed()
+                        .max(0)
+                        .cast_unsigned();
                 }
                 4 => {
                     expect_wire(wt, WIRE_VARINT)?;
-                    msg.revision = decode_varint(buf, &mut pos)?;
+                    msg.revision = decode_varint(buf, &mut pos)?
+                        .cast_signed()
+                        .max(0)
+                        .cast_unsigned();
+                }
+                5 => {
+                    expect_wire(wt, WIRE_VARINT)?;
+                    msg.options.order = match decode_varint(buf, &mut pos)? {
+                        0 => SortOrder::None,
+                        1 => SortOrder::Ascend,
+                        2 => SortOrder::Descend,
+                        v => return Err(ProtoError::InvalidOption("sort order", v)),
+                    };
+                }
+                6 => {
+                    expect_wire(wt, WIRE_VARINT)?;
+                    msg.options.target = match decode_varint(buf, &mut pos)? {
+                        0 => SortTarget::Key,
+                        1 => SortTarget::Version,
+                        2 => SortTarget::Create,
+                        3 => SortTarget::Mod,
+                        4 => SortTarget::Value,
+                        v => return Err(ProtoError::InvalidOption("sort target", v)),
+                    };
+                }
+                10..=13 => {
+                    expect_wire(wt, WIRE_VARINT)?;
+                    let revision = decode_varint(buf, &mut pos)?.cast_signed();
+                    match field {
+                        10 => msg.options.min_mod_revision = revision,
+                        11 => msg.options.max_mod_revision = revision,
+                        12 => msg.options.min_create_revision = revision,
+                        _ => msg.options.max_create_revision = revision,
+                    }
                 }
                 7 => {
                     expect_wire(wt, WIRE_VARINT)?;
@@ -569,6 +615,7 @@ impl ProtoMessage for TxnCompare {
             CompareTarget::Create => 1,
             CompareTarget::Mod => 2,
             CompareTarget::Value => 3,
+            CompareTarget::Lease => 4,
         };
         encode_u64_if_nonzero(1, result_code, out);
         encode_u64_if_nonzero(2, target_code, out);
@@ -579,6 +626,7 @@ impl ProtoMessage for TxnCompare {
             CompareTarget::Create => encode_u64_always(5, self.int_value, out),
             CompareTarget::Mod => encode_u64_always(6, self.int_value, out),
             CompareTarget::Value => encode_bytes_always(7, &self.byte_value, out),
+            CompareTarget::Lease => encode_u64_always(8, self.int_value, out),
         }
         encode_bytes_if_nonempty(64, &self.range_end, out);
     }
@@ -606,6 +654,7 @@ impl ProtoMessage for TxnCompare {
                         1 => CompareTarget::Create,
                         2 => CompareTarget::Mod,
                         3 => CompareTarget::Value,
+                        4 => CompareTarget::Lease,
                         _ => return Err(ProtoError::InvalidWireType(wt)),
                     };
                 }
@@ -613,7 +662,7 @@ impl ProtoMessage for TxnCompare {
                     expect_wire(wt, WIRE_LEN)?;
                     msg.key = read_len_slice(buf, &mut pos)?.to_vec();
                 }
-                4..=6 => {
+                4..=6 | 8 => {
                     expect_wire(wt, WIRE_VARINT)?;
                     msg.int_value = decode_varint(buf, &mut pos)?;
                 }

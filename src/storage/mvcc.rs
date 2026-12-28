@@ -1035,7 +1035,7 @@ impl RedbMvccEngine {
                 revision: visible_rev,
                 serializable: true,
                 keys_only: false,
-                count_only: false,
+                ..RangeRequest::default()
             };
             self.scan_table_at_revision(
                 &key_tbl,
@@ -1152,7 +1152,7 @@ impl RedbMvccEngine {
                     current: meta.current_revision,
                 });
             }
-            if req.revision < meta.compacted_revision {
+            if req.revision <= meta.compacted_revision {
                 return Err(StorageError::Compacted {
                     compact_revision: meta.compacted_revision,
                 });
