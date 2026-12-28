@@ -168,6 +168,34 @@ impl Restore {
     }
 }
 
+impl Version {
+    fn snapshot_record(&self, cipher: &ValueCipher) -> Result<SnapshotKeyVersion, StorageError> {
+        let kv = self.project(cipher, true)?;
+        Ok(SnapshotKeyVersion {
+            key: kv.key,
+            create_revision: kv.create_revision,
+            mod_revision: kv.mod_revision,
+            version: kv.version,
+            lease: kv.lease,
+            is_tombstone: kv.version == 0,
+            plaintext_value: kv.value,
+        })
+    }
+}
+
+#[cfg(feature = "raft")]
+pub(crate) struct PinnedRow<'a>(&'a ValueCipher, Arc<Version>);
+
+#[cfg(feature = "raft")]
+impl serde::Serialize for PinnedRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.1
+            .snapshot_record(self.0)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
 impl Root {
     pub(super) fn visit_image(
         &self,
@@ -192,25 +220,30 @@ impl Root {
     }
 
     pub(crate) fn export(&self, cipher: &ValueCipher) -> Result<MvccSnapshotData, StorageError> {
-        let mut key_versions = Vec::new();
-        self.visit_image(
-            self.meta.compacted_revision.max(2),
-            self.meta.current_revision,
-            |row| {
-                let kv = row.project(cipher, true)?;
-                key_versions.push(SnapshotKeyVersion {
-                    key: kv.key,
-                    create_revision: kv.create_revision,
-                    mod_revision: kv.mod_revision,
-                    version: kv.version,
-                    lease: kv.lease,
-                    is_tombstone: kv.version == 0,
-                    plaintext_value: kv.value,
-                });
-                Ok(())
-            },
-        )?;
-        key_versions.sort_by_key(|row| row.mod_revision);
+        self.snapshot_with(|row| row.snapshot_record(cipher))
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) fn snapshot_view<'a>(
+        &self,
+        cipher: &'a ValueCipher,
+    ) -> Result<MvccSnapshotData<PinnedRow<'a>>, StorageError> {
+        self.snapshot_with(|row| Ok(PinnedRow(cipher, row)))
+    }
+
+    fn snapshot_with<T>(
+        &self,
+        project: impl Fn(Arc<Version>) -> Result<T, StorageError>,
+    ) -> Result<MvccSnapshotData<T>, StorageError> {
+        let floor = self.meta.compacted_revision.max(2);
+        let mut rows = Vec::new();
+        self.visit_image(floor, self.meta.current_revision, |row| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
+        let anchors = rows.partition_point(|row| row.meta.mod_revision < floor);
+        rows[..anchors].sort_by_key(|row| row.meta.mod_revision);
+        let key_versions = rows.into_iter().map(project).collect::<Result<_, _>>()?;
         Ok(MvccSnapshotData {
             cluster_id: self.meta.cluster_id,
             last_included_index: self.meta.applied_log_index,
@@ -249,6 +282,12 @@ impl MvccEngine {
         (start.max(2)..=end.min(root.meta.current_revision))
             .map(|r| root.batch(r))
             .collect()
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) fn snapshot_view(&self) -> Result<MvccSnapshotData<PinnedRow<'_>>, StorageError> {
+        let root = self.root.read().clone();
+        root.snapshot_view(&self.cipher)
     }
 
     #[doc = "Exports a portable snapshot from one pinned root."]

@@ -457,6 +457,13 @@ async fn etcd_v3_mtls_rejection_kv_cas_lease_expiration_and_maintenance() {
 
     // 5. Maintenance/Snapshot streaming download & reassembly
     {
+        let head: PutResponse = grpc_unary_call(
+            &mut h2,
+            EtcdGrpcMethod::KvPut,
+            &PutRequest::new(b"/snapshot".to_vec(), vec![7; 90_000]),
+        )
+        .await
+        .unwrap();
         let req = Request::builder()
             .method(Method::POST)
             .uri(EtcdGrpcMethod::MaintenanceSnapshot.path())
@@ -469,17 +476,18 @@ async fn etcd_v3_mtls_rejection_kv_cas_lease_expiration_and_maintenance() {
         let mut dec = GrpcFrameDecoder::new(DEFAULT_MAX_GRPC_FRAME_BYTES);
         dec.push_chunk(&raw);
         let mut snap_blob = Vec::new();
-        let mut saw_zero_rem = false;
+        let mut expected_len = None;
         while let Some(chunk) = dec.next_message::<SnapshotChunk>().unwrap() {
+            assert_eq!(chunk.header.revision, head.header.revision);
+            assert!((1..=32 * 1024).contains(&chunk.blob.len()));
             snap_blob.extend_from_slice(&chunk.blob);
-            if chunk.remaining_bytes == 0 {
-                saw_zero_rem = true;
-            }
+            let total = snap_blob.len() as u64 + chunk.remaining_bytes;
+            assert_eq!(*expected_len.get_or_insert(total), total);
         }
-        assert!(saw_zero_rem && !snap_blob.is_empty());
+        assert_eq!(expected_len, Some(snap_blob.len() as u64));
         let decoded_snap: cho::storage::MvccSnapshotData =
             postcard::from_bytes(&snap_blob).unwrap();
-        assert!(decoded_snap.current_revision >= 9);
+        assert_eq!(decoded_snap.current_revision, head.header.revision);
     }
 
     // 6. Compact & verify gRPC OutOfRange (status 11) on compacted revision

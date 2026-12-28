@@ -532,7 +532,10 @@ impl RaftNode {
             }
             ChoFastRequest::Status => Ok(ChoFastResponse::Status(self.maintenance_status())),
             ChoFastRequest::Snapshot => {
-                let blob = self.export_snapshot_bytes()?;
+                let node = self.clone();
+                let blob = tokio::task::spawn_blocking(move || node.export_snapshot_bytes())
+                    .await
+                    .map_err(unavailable)??;
                 Ok(ChoFastResponse::Snapshot(blob))
             }
             ChoFastRequest::Watch(_) => Err(ChoWireError::InvalidArgument(
@@ -663,7 +666,7 @@ impl RaftNode {
         let snap = self
             .machine
             .mvcc
-            .export_snapshot()
+            .snapshot_view()
             .map_err(|e| e.to_wire_error())?;
         postcard::to_stdvec(&snap).map_err(|e| ChoWireError::Internal(e.to_string()))
     }

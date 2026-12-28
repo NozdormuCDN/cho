@@ -221,7 +221,14 @@ impl RaftNetworkV2<RaftTypes> for Link {
     ) -> Result<SnapshotResponse<RaftTypes>, StreamingError<RaftTypes>> {
         let send = async {
             let image = tokio::task::spawn_blocking(move || {
-                postcard::to_stdvec(&snapshot.snapshot.export()?).map_err(io::Error::other)
+                match snapshot.snapshot {
+                    Image::Pinned(root, cipher) => {
+                        let view = root.snapshot_view(&cipher).map_err(io::Error::other)?;
+                        postcard::to_stdvec(&view)
+                    }
+                    Image::Received(image) => postcard::to_stdvec(&image),
+                }
+                .map_err(io::Error::other)
             })
             .await
             .map_err(unreachable)?

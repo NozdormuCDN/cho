@@ -3,6 +3,7 @@
 //! (`/cho.v1.Fast/{Call,Watch}`), strictly enforcing client certificates via `WebPkiClientVerifier`.
 
 use std::convert::Infallible;
+use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -384,6 +385,44 @@ async fn handle_grpc_unary(
     }
 }
 
+const SNAPSHOT_CHUNK_BYTES: usize = 32 * 1024;
+
+struct SnapshotWriter<'a> {
+    tx: &'a mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
+    chunk: SnapshotChunk,
+}
+
+impl Write for SnapshotWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min(SNAPSHOT_CHUNK_BYTES - self.chunk.blob.len());
+        self.chunk.blob.extend_from_slice(&buf[..n]);
+        if self.chunk.blob.len() == SNAPSHOT_CHUNK_BYTES {
+            self.flush()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.chunk.blob.is_empty() {
+            return Ok(());
+        }
+        self.chunk.remaining_bytes = self
+            .chunk
+            .remaining_bytes
+            .checked_sub(self.chunk.blob.len() as u64)
+            .ok_or_else(|| io::Error::other("snapshot size mismatch"))?;
+        let frame = Frame::data(encode_grpc_message(&self.chunk));
+        tokio::runtime::Handle::current()
+            .block_on(
+                self.tx
+                    .send_timeout(Ok(frame), std::time::Duration::from_secs(30)),
+            )
+            .map_err(io::Error::other)?;
+        self.chunk.blob.clear();
+        Ok(())
+    }
+}
+
 async fn handle_grpc_snapshot_stream(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
@@ -401,53 +440,41 @@ async fn handle_grpc_snapshot_stream(
         return grpc_error_response(GrpcStatus::InvalidArgument, &e.to_string());
     }
 
-    let blob = match raft.export_snapshot_bytes() {
-        Ok(b) => b,
-        Err(e) => {
-            let (st, msg) = map_wire_error_to_grpc(&e);
-            return grpc_error_response(st, &msg);
-        }
-    };
-
-    let header = raft.mvcc().make_header(
-        raft.node_id(),
-        raft.current_term(),
-        raft.mvcc().current_revision(),
-    );
-    let (tx, rx) = mpsc::channel(32);
-
+    let (tx, rx) = mpsc::channel(2);
     tokio::spawn(async move {
-        let chunk_sz = 32 * 1024;
-        let total = blob.len();
-        let mut offset = 0usize;
-        loop {
-            let end = (offset + chunk_sz).min(total);
-            let rem = (total - end) as u64;
-            let chunk = SnapshotChunk {
-                header,
-                remaining_bytes: rem,
-                blob: blob[offset..end].to_vec(),
+        let sender = tx.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let view = raft.mvcc().snapshot_view()?;
+            let header =
+                raft.mvcc()
+                    .make_header(raft.node_id(), raft.current_term(), view.current_revision);
+            let writer = SnapshotWriter {
+                tx: &sender,
+                chunk: SnapshotChunk {
+                    header,
+                    remaining_bytes: postcard::experimental::serialized_size(&view)? as u64,
+                    blob: Vec::with_capacity(SNAPSHOT_CHUNK_BYTES),
+                },
             };
-            if tx
-                .send(Ok(Frame::data(encode_grpc_message(&chunk))))
-                .await
-                .is_err()
-            {
-                return;
+            let writer = postcard::to_io(&view, writer)?;
+            if writer.chunk.remaining_bytes != 0 {
+                return Err(crate::storage::StorageError::Integrity(
+                    "truncated snapshot".to_owned(),
+                ));
             }
-            if end >= total {
-                break;
+            Ok(())
+        })
+        .await;
+        let trailers = match result {
+            Ok(Ok(())) => build_grpc_trailers(GrpcStatus::Ok, None),
+            Ok(Err(e)) => {
+                let (status, msg) = map_wire_error_to_grpc(&e.to_wire_error());
+                build_grpc_trailers(status, Some(&msg))
             }
-            offset = end;
-        }
-        let _ = tx
-            .send(Ok(Frame::trailers(build_grpc_trailers(
-                GrpcStatus::Ok,
-                None,
-            ))))
-            .await;
+            Err(e) => build_grpc_trailers(GrpcStatus::Internal, Some(&e.to_string())),
+        };
+        let _ = tx.send(Ok(Frame::trailers(trailers))).await;
     });
-
     grpc_streaming_response(rx)
 }
 

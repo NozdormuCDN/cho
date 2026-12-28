@@ -2,6 +2,64 @@ use super::*;
 use std::fs;
 use tempfile::tempdir;
 
+#[cfg(feature = "raft")]
+#[test]
+fn snapshot_view_pins_encrypted_spill_and_preserves_the_portable_format() {
+    let dir = tempdir().unwrap();
+    let mut cfg = MvccConfig::new(dir.path().join("state"), 88);
+    cfg.encrypt_mode = EncryptMode::AllValues;
+    cfg.encryption_key = Some([7; 32]);
+    cfg.spill_history = true;
+    let db = MvccEngine::open(cfg, Arc::default()).unwrap();
+    for i in 1_u8..=6 {
+        db.apply_put(
+            u64::from(i),
+            1,
+            1,
+            &PutRequest::new(vec![3 - i % 3], vec![i; 70_000]),
+        )
+        .unwrap();
+    }
+    db.apply_compact(
+        7,
+        1,
+        1,
+        &CompactRequest {
+            revision: 5,
+            physical: true,
+        },
+    )
+    .unwrap();
+    db.flush_durable().unwrap();
+    let original = db.export_snapshot().unwrap();
+    let view = db.snapshot_view().unwrap();
+    db.apply_put(8, 1, 1, &PutRequest::new(vec![2], vec![9]))
+        .unwrap();
+    db.apply_compact(
+        9,
+        1,
+        1,
+        &CompactRequest {
+            revision: 8,
+            physical: true,
+        },
+    )
+    .unwrap();
+    db.flush_durable().unwrap();
+    assert_eq!(view.current_revision, 7);
+    assert_eq!(db.current_revision(), 8);
+    let bytes = postcard::to_io(&view, Vec::new()).unwrap();
+    assert_eq!(bytes, postcard::to_stdvec(&original).unwrap());
+    assert_eq!(
+        postcard::experimental::serialized_size(&view).unwrap(),
+        bytes.len()
+    );
+    let corrupt = db.root.read().get(&[2], 0).unwrap();
+    let view = db.snapshot_view().unwrap();
+    corrupt.envelope.replace(vec![0]);
+    assert!(postcard::to_io(&view, std::io::sink()).is_err());
+}
+
 #[test]
 fn checkpoint_reuses_immutable_segments_and_seals_each_new_value_once() {
     let dir = tempdir().unwrap();

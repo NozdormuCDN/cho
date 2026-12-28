@@ -97,7 +97,7 @@ pub struct StoredLease {
 /// Portable MVCC state machine snapshot image used for Raft `InstallSnapshot` and
 /// `Maintenance/Snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MvccSnapshotData {
+pub struct MvccSnapshotData<Record = SnapshotKeyVersion> {
     /// Cluster ID.
     pub cluster_id: u64,
     /// Last included Raft log index.
@@ -113,7 +113,7 @@ pub struct MvccSnapshotData {
     /// All active leases.
     pub leases: Vec<StoredLease>,
     /// Decrypted `(composite_key, create_revision, mod_revision, version, lease, is_tombstone, plaintext)` entries.
-    pub key_versions: Vec<SnapshotKeyVersion>,
+    pub key_versions: Vec<Record>,
 }
 
 /// Single multi-version record inside [`MvccSnapshotData`] (stored decrypted so replicas with
