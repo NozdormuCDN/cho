@@ -50,7 +50,7 @@ pub(crate) fn descriptors(membership: &Membership) -> Vec<ClusterMember> {
 }
 
 #[doc = "Writer epoch for the WAL, immutable segments and manifest."]
-pub const STORAGE_FORMAT: u8 = 4;
+pub const STORAGE_FORMAT: u8 = 5;
 #[doc = "Supported storage epochs."]
 pub const READABLE_FORMATS: &[u8] = &[STORAGE_FORMAT];
 
@@ -261,11 +261,57 @@ impl MvccEngine {
         cfg: MvccConfig,
         congestion: Arc<ChoCongestionController>,
     ) -> Result<Self, StorageError> {
+        let db = Self::load(cfg, congestion, None)?;
+        db.images.lock().remove_orphans()?;
+        Ok(db)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn open_volume(
+        cfg: MvccConfig,
+        congestion: Arc<ChoCongestionController>,
+        member: u64,
+        wal_dir: PathBuf,
+        segment_bytes: usize,
+    ) -> Result<(Self, super::RegionWal), StorageError> {
+        if member == 0 {
+            return Err(StorageError::InvalidArgument("zero member ID".to_owned()));
+        }
+        let db = Self::load(cfg, congestion.clone(), Some(member))?;
+        let wal = super::RegionWal::open_bound(
+            wal_dir,
+            segment_bytes,
+            congestion,
+            db.cipher.clone(),
+            Some(super::wal::VolumeId {
+                cluster: db.cluster_id,
+                member,
+            }),
+        )?;
+        let (applied, term) = db.applied_position();
+        let state = wal.hard_state();
+        if state.term() < term
+            || applied < wal.compacted_floor().0
+            || (applied <= state.commit_index() && wal.term_of(applied) != Some(term))
+        {
+            return Err(StorageError::Integrity(
+                "WAL conflicts with recovery image".to_owned(),
+            ));
+        }
+        db.images.lock().remove_orphans()?;
+        Ok((db, wal))
+    }
+
+    fn load(
+        cfg: MvccConfig,
+        congestion: Arc<ChoCongestionController>,
+        member: Option<u64>,
+    ) -> Result<Self, StorageError> {
         let cipher = Arc::new(ValueCipher::new(
             cfg.encrypt_mode,
             cfg.encryption_key.as_ref(),
         )?);
-        let (images, root) = Images::open(&cfg, &cipher, congestion)?;
+        let (images, root) = Images::open(&cfg, &cipher, congestion, member)?;
         Ok(Self {
             current_revision: AtomicU64::new(root.meta.current_revision),
             cluster_id: cfg.cluster_id,

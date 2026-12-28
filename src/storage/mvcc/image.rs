@@ -195,6 +195,7 @@ impl Segment {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     format: u8,
+    member_id: Option<u64>,
     generation: u64,
     meta: PersistedMeta,
     members: Membership,
@@ -264,6 +265,7 @@ pub(super) enum Cut {
 }
 
 pub(super) struct Images {
+    member_id: Option<u64>,
     path: PathBuf,
     _lock: File,
     directory: File,
@@ -280,6 +282,7 @@ impl Images {
         cfg: &MvccConfig,
         cipher: &ValueCipher,
         congestion: Arc<ChoCongestionController>,
+        member_id: Option<u64>,
     ) -> Result<(Self, Root), StorageError> {
         let path = &cfg.db_path;
         let parent = path
@@ -288,8 +291,9 @@ impl Images {
             .unwrap_or(Path::new("."));
         let error = io_error(path);
         fs::create_dir_all(parent).map_err(&error)?;
+        let existing = path.try_exists().map_err(&error)?;
         let lock = File::options()
-            .create(true)
+            .create(!existing)
             .truncate(false)
             .write(true)
             .open(path.with_added_extension("lock"))
@@ -297,6 +301,7 @@ impl Images {
         lock.try_lock()
             .map_err(|e| StorageError::Integrity(format!("MVCC writer unavailable: {e}")))?;
         let mut store = Self {
+            member_id,
             path: path.clone(),
             _lock: lock,
             directory: File::open(parent).map_err(&error)?,
@@ -309,52 +314,11 @@ impl Images {
         };
         if path.try_exists().map_err(&error)? {
             let (manifest, root) = Manifest::load(path, cipher, cfg.spill_history)?;
-            if root.meta.cluster_id != cfg.cluster_id {
+            if root.meta.cluster_id != cfg.cluster_id || manifest.member_id != member_id {
                 return Err(StorageError::Integrity(
-                    "manifest belongs to another cluster".to_owned(),
+                    "manifest belongs to another cluster or member".to_owned(),
                 ));
             }
-            let retained: std::collections::HashSet<_> = manifest
-                .segments
-                .iter()
-                .map(|segment| (segment.generation, segment.first))
-                .collect();
-            let file = path
-                .file_name()
-                .ok_or_else(|| StorageError::Integrity("missing manifest name".to_owned()))?;
-            for entry in fs::read_dir(parent).map_err(&error)? {
-                let entry = entry.map_err(&error)?;
-                let name = entry.file_name();
-                let Some(suffix) = name
-                    .as_encoded_bytes()
-                    .strip_prefix(file.as_encoded_bytes())
-                else {
-                    continue;
-                };
-                let remove = match suffix {
-                    b".tmp" | b".segment.tmp" => true,
-                    _ => {
-                        let Some((generation, first)) = std::str::from_utf8(suffix)
-                            .ok()
-                            .and_then(|s| s.strip_prefix('.'))
-                            .and_then(|s| s.strip_suffix(".segment"))
-                            .and_then(|s| s.split_once('-'))
-                        else {
-                            continue;
-                        };
-                        let (Ok(generation), Ok(first)) =
-                            (generation.parse::<u64>(), first.parse::<u64>())
-                        else {
-                            continue;
-                        };
-                        !retained.contains(&(generation, first))
-                    }
-                };
-                if remove {
-                    fs::remove_file(entry.path()).map_err(&error)?;
-                }
-            }
-            store.directory.sync_all().map_err(&error)?;
             store.active = Some(manifest);
             Ok((store, root))
         } else {
@@ -371,12 +335,76 @@ impl Images {
         }
     }
 
+    pub(super) fn remove_orphans(&self) -> Result<(), StorageError> {
+        let path = &self.path;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let error = io_error(path);
+        let Some(manifest) = &self.active else {
+            return Ok(());
+        };
+        let retained: std::collections::HashSet<_> = manifest
+            .segments
+            .iter()
+            .map(|segment| (segment.generation, segment.first))
+            .collect();
+        let file = path
+            .file_name()
+            .ok_or_else(|| StorageError::Integrity("missing manifest name".to_owned()))?;
+        for entry in fs::read_dir(parent).map_err(&error)? {
+            let entry = entry.map_err(&error)?;
+            let name = entry.file_name();
+            let Some(suffix) = name
+                .as_encoded_bytes()
+                .strip_prefix(file.as_encoded_bytes())
+            else {
+                continue;
+            };
+            let remove = match suffix {
+                b".tmp" | b".segment.tmp" => true,
+                _ => {
+                    let Some((generation, first)) = std::str::from_utf8(suffix)
+                        .ok()
+                        .and_then(|s| s.strip_prefix('.'))
+                        .and_then(|s| s.strip_suffix(".segment"))
+                        .and_then(|s| s.split_once('-'))
+                    else {
+                        continue;
+                    };
+                    let (Ok(generation), Ok(first)) =
+                        (generation.parse::<u64>(), first.parse::<u64>())
+                    else {
+                        continue;
+                    };
+                    !retained.contains(&(generation, first))
+                }
+            };
+            if remove {
+                fs::remove_file(entry.path()).map_err(&error)?;
+            }
+        }
+        self.directory.sync_all().map_err(&error)?;
+        Ok(())
+    }
+
     #[cfg(feature = "server")]
-    pub(super) fn verify(path: &Path, cipher: &ValueCipher) -> Result<Root, StorageError> {
+    pub(super) fn verify(
+        path: &Path,
+        cipher: &ValueCipher,
+        member: u64,
+    ) -> Result<(File, Root), StorageError> {
         let lock = File::open(path.with_added_extension("lock")).map_err(io_error(path))?;
         lock.try_lock_shared()
             .map_err(|e| StorageError::Integrity(format!("MVCC writer active: {e}")))?;
-        Ok(Manifest::load(path, cipher, true)?.1)
+        let (manifest, root) = Manifest::load(path, cipher, true)?;
+        if manifest.member_id != Some(member) {
+            return Err(StorageError::Integrity(
+                "manifest belongs to another member".to_owned(),
+            ));
+        }
+        Ok((lock, root))
     }
 
     pub(super) fn bytes(&self) -> u64 {
@@ -514,6 +542,7 @@ impl Images {
         }
         let manifest = Manifest {
             format: STORAGE_FORMAT,
+            member_id: self.member_id,
             generation,
             meta: root.meta,
             members: root.members.as_ref().clone(),

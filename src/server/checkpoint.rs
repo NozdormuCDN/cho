@@ -104,11 +104,12 @@ impl Checkpoint {
         let (mode, kek) = config.encryption(false)?;
         let cipher = ValueCipher::new(mode, kek.as_ref())?;
         let checkpoint::Record {
+            lock: _lock,
             format,
             meta,
             mut members,
             kv,
-        } = checkpoint::read(&manifest, &cipher, key.as_bytes())?;
+        } = checkpoint::read(&manifest, &cipher, config.node_id, key.as_bytes())?;
         members.sort_unstable_by_key(|m| m.id);
         if meta.cluster_id != config.cluster_id
             || config.node_id == 0
@@ -124,6 +125,10 @@ impl Checkpoint {
             meta.applied_log_index,
             meta.applied_log_term,
             &cipher,
+            Some(wal::VolumeId {
+                cluster: meta.cluster_id,
+                member: config.node_id,
+            }),
             |bytes| {
                 let (_, trailing) = postcard::take_from_bytes::<LogPayload>(bytes)?;
                 if !trailing.is_empty() {

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::raft::{RaftConfig, RaftNode};
-use crate::storage::{ChoCongestionController, MvccConfig, MvccEngine, RegionWal};
+use crate::storage::{ChoCongestionController, MvccConfig, MvccEngine};
 use tokio::net::TcpListener;
 
 pub use checkpoint::{Checkpoint, probe_local};
@@ -77,13 +77,13 @@ impl ChoNodeHandle {
         mvcc_cfg.l1_max_bytes = config.l1_cache_max_bytes;
         mvcc_cfg.spill_history = config.spill_history;
         mvcc_cfg.l1_max_entries = config.l1_cache_max_entries;
-        let mvcc = Arc::new(MvccEngine::open(mvcc_cfg, Arc::clone(&congestion))?);
-        let wal = Arc::new(RegionWal::open_with_cipher(
+        let (mvcc, wal) = MvccEngine::open_volume(
+            mvcc_cfg,
+            Arc::clone(&congestion),
+            config.node_id,
             wal_dir,
             config.wal_segment_size_bytes,
-            Arc::clone(&congestion),
-            Arc::clone(mvcc.cipher()),
-        )?);
+        )?;
         fs::File::open(&config.data_dir)?.sync_all()?;
 
         let raft_tls = config.tls.to_raft_material();
@@ -104,7 +104,15 @@ impl ChoNodeHandle {
             peer_max_window_bytes: config.peer_max_window_bytes,
         };
 
-        let raft = RaftNode::start(raft_cfg, wal, mvcc, congestion, &raft_tls, peer_udp).await?;
+        let raft = RaftNode::start(
+            raft_cfg,
+            Arc::new(wal),
+            Arc::new(mvcc),
+            congestion,
+            &raft_tls,
+            peer_udp,
+        )
+        .await?;
 
         let shutdown_rx = raft.shutdown_tx.subscribe();
         let mut server_tasks = Vec::with_capacity(2);

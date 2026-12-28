@@ -18,7 +18,7 @@ use crate::storage::{EncryptMode, StorageError, ValueCipher};
 use zeroize::Zeroizing;
 
 /// 4-byte magic prefix on every 28-byte WAL frame header.
-pub const WAL_MAGIC: [u8; 4] = *b"CHO4";
+pub const WAL_MAGIC: [u8; 4] = [b'C', b'H', b'O', b'0' + super::mvcc::STORAGE_FORMAT];
 
 /// Exact byte size of every WAL record header (`28 B`).
 pub const WAL_HEADER_LEN: usize = 28;
@@ -154,8 +154,15 @@ struct SegmentMeta {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VolumeId {
+    pub(crate) cluster: u64,
+    pub(crate) member: u64,
+}
+
 #[derive(Debug, Default)]
 struct WalIndex {
+    owner: Option<VolumeId>,
     entries: BTreeMap<u64, EntryLocation>,
     hard_state: WalHardState,
 }
@@ -258,7 +265,22 @@ impl RegionWal {
         congestion: Arc<ChoCongestionController>,
         cipher: Arc<ValueCipher>,
     ) -> Result<Self, StorageError> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::open_bound(
+            dir.as_ref().to_path_buf(),
+            segment_size_bytes,
+            congestion,
+            cipher,
+            None,
+        )
+    }
+
+    pub(super) fn open_bound(
+        dir: PathBuf,
+        segment_size_bytes: usize,
+        congestion: Arc<ChoCongestionController>,
+        cipher: Arc<ValueCipher>,
+        owner: Option<VolumeId>,
+    ) -> Result<Self, StorageError> {
         fs::create_dir_all(&dir).map_err(|source| StorageError::Io {
             path: dir.clone(),
             source,
@@ -268,7 +290,10 @@ impl RegionWal {
         let mut seg_ids = list_segment_ids(&dir)?;
         seg_ids.sort_unstable();
 
-        let mut index = WalIndex::default();
+        let mut index = WalIndex {
+            owner,
+            ..WalIndex::default()
+        };
         let mut segments = BTreeMap::new();
         let mut active_segment_id = 0u64;
         let mut active_offset = 0u64;
@@ -473,7 +498,7 @@ impl RegionWal {
         }
 
         if let Some(hs) = hard_state {
-            let encoded_hs = postcard::to_stdvec(&hs)?;
+            let encoded_hs = postcard::to_stdvec(&(self.index.read().owner, hs))?;
             let frame = encode_frame(
                 RECORD_HARD_STATE,
                 hs.term(),
@@ -771,7 +796,7 @@ fn segment_path(dir: &Path, seg_id: u64) -> PathBuf {
     dir.join(format!("wal_seg_{seg_id:08}.dat"))
 }
 
-fn list_segment_ids(dir: &Path) -> Result<Vec<u64>, StorageError> {
+pub(crate) fn list_segment_ids(dir: &Path) -> Result<Vec<u64>, StorageError> {
     let mut ids = Vec::new();
     let rd = fs::read_dir(dir).map_err(|source| StorageError::Io {
         path: dir.to_path_buf(),
@@ -909,11 +934,15 @@ pub(crate) fn verify_checkpoint(
     index: u64,
     term: u64,
     cipher: &ValueCipher,
+    owner: Option<VolumeId>,
     check_command: fn(&[u8]) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     let mut segments = list_segment_ids(dir)?;
     segments.sort_unstable();
-    let mut wal = WalIndex::default();
+    let mut wal = WalIndex {
+        owner,
+        ..WalIndex::default()
+    };
     for id in segments {
         let path = segment_path(dir, id);
         let file = File::open(&path).map_err(|source| StorageError::Io {
@@ -1027,7 +1056,14 @@ fn recover_segment(
                 );
             }
             RECORD_HARD_STATE => {
-                wal.hard_state = postcard::from_bytes(&payload)?;
+                let ((owner, state), trailing) =
+                    postcard::take_from_bytes::<(Option<VolumeId>, WalHardState)>(&payload)?;
+                if owner != wal.owner || !trailing.is_empty() || state.term() != index_or_term {
+                    return Err(StorageError::Integrity(
+                        "WAL identity or state mismatch".to_owned(),
+                    ));
+                }
+                wal.hard_state = state;
             }
             RECORD_TRUNCATE_FROM => {
                 let _ = wal.entries.split_off(&index_or_term);
@@ -1133,9 +1169,13 @@ mod tests {
         };
         wal.append_and_sync(&[entry(1)], Some(progress)).unwrap();
         drop(wal);
-        verify_checkpoint(dir.path(), 9, 3, &ValueCipher::default(), |_| Ok(())).unwrap();
-        assert!(verify_checkpoint(dir.path(), 9, 2, &ValueCipher::default(), |_| Ok(())).is_err());
-        assert!(verify_checkpoint(dir.path(), 1, 3, &ValueCipher::default(), |_| Ok(())).is_err());
+        verify_checkpoint(dir.path(), 9, 3, &ValueCipher::default(), None, |_| Ok(())).unwrap();
+        assert!(
+            verify_checkpoint(dir.path(), 9, 2, &ValueCipher::default(), None, |_| Ok(())).is_err()
+        );
+        assert!(
+            verify_checkpoint(dir.path(), 1, 3, &ValueCipher::default(), None, |_| Ok(())).is_err()
+        );
     }
 
     #[test]

@@ -23,7 +23,10 @@ pub(super) fn is_fresh_volume(dir: &Path) -> Result<bool, ChoError> {
     }
     let manifest = dir.join(MVCC_FILE).try_exists()?;
     let wal = dir.join(WAL_DIR).try_exists()?;
-    if manifest != wal || dir.join("mvcc.redb").try_exists()? {
+    if manifest != wal
+        || dir.join("mvcc.redb").try_exists()?
+        || (wal && crate::storage::wal::list_segment_ids(&dir.join(WAL_DIR))?.is_empty())
+    {
         return Err(ChoError::Config(
             "incompatible or incomplete Cho volume".to_owned(),
         ));

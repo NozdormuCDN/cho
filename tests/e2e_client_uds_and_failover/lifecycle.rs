@@ -35,7 +35,7 @@ fn reader_contract_requires_both_directions() {
     let dir = tmp.path();
     let manifest = run(dir, &["storage", "manifest"]);
     let current = success(&manifest);
-    assert_eq!(current["writer"], 4);
+    assert_eq!(current["writer"], 5);
     let check = |candidate: &Value| {
         fs::write(dir.join("candidate"), candidate.to_string()).unwrap();
         run(dir, &["storage", "manifest", "--check", "candidate"])
@@ -221,7 +221,7 @@ async fn only_the_openraft_epoch_can_be_opened() {
     let proof = cho::server::Checkpoint::capture(&config, KEY).unwrap();
     proof.verify(&config).unwrap();
     let mut bytes = fs::read(&manifest).unwrap();
-    for epoch in [1, 2, 3, 99] {
+    for epoch in [1, 2, 3, 4, 99] {
         bytes[4] = epoch;
         let checksum = crc32fast::hash(&bytes[4..]);
         bytes[..4].copy_from_slice(&checksum.to_le_bytes());
@@ -301,4 +301,84 @@ async fn local_readiness_survives_missing_quorum_and_checks_restored_records() {
     fs::rename(dir.join("detached"), volume).unwrap();
     isolated.shutdown().await.unwrap();
     assert!(!missing.status.success());
+}
+
+#[tokio::test]
+async fn a_stopped_volume_cannot_silently_change_its_raft_identity() {
+    let dir = tempdir().unwrap();
+    let path = write_config(dir.path());
+    let mut cfg = ChoDaemonToml::from_toml_path(&path)
+        .unwrap()
+        .into_node_config()
+        .unwrap();
+    let node = ChoNodeHandle::start_node(cfg.clone()).await.unwrap();
+    node.shutdown().await.unwrap();
+    cfg.node_id += 1;
+    let result = ChoNodeHandle::start_node(cfg).await;
+    if let Ok(node) = result {
+        node.shutdown().await.unwrap();
+        panic!("volume accepted another member ID");
+    }
+}
+
+#[tokio::test]
+async fn missing_wal_or_lock_cannot_be_recreated_under_an_applied_image() {
+    for missing in [
+        "mvcc.manifest.lock",
+        "wal/wal_seg_00000001.dat",
+        "zero-vote",
+    ] {
+        let tmp = tempdir().unwrap();
+        let path = write_config(tmp.path());
+        let cfg = ChoDaemonToml::from_toml_path(&path)
+            .unwrap()
+            .into_node_config()
+            .unwrap();
+        let node = ChoNodeHandle::start_node(cfg.clone()).await.unwrap();
+        node.shutdown().await.unwrap();
+        let volume = &cfg.data_dir;
+        let manifest = fs::read(volume.join("mvcc.manifest")).unwrap();
+        let orphan = volume.join("mvcc.manifest.tmp");
+        fs::write(&orphan, b"preserve").unwrap();
+        if missing == "zero-vote" {
+            fs::write(volume.join("wal/wal_seg_00000001.dat"), [0; 4096]).unwrap();
+        } else {
+            fs::remove_file(volume.join(missing)).unwrap();
+        }
+        assert!(
+            ChoNodeHandle::start_node(cfg.clone()).await.is_err(),
+            "{missing}"
+        );
+        assert!(!volume.join(missing).exists());
+        assert_eq!(fs::read(orphan).unwrap(), b"preserve");
+        assert_eq!(fs::read(volume.join("mvcc.manifest")).unwrap(), manifest);
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_wal_with_the_same_commit_index_cannot_be_paired_with_a_manifest() {
+    let dir = tempdir().unwrap();
+    let config = ChoDaemonToml::from_toml_path(&write_config(dir.path())).unwrap();
+    let first = config.clone().into_node_config().unwrap();
+    let mut other = first.clone();
+    other.data_dir = dir.path().join("other");
+    other.cluster_id += 1;
+    for cfg in [&first, &other] {
+        let node = ChoNodeHandle::start_node(cfg.clone()).await.unwrap();
+        let client = ChoClient::connect_unix(cfg.unix_socket_path.as_ref().unwrap())
+            .await
+            .unwrap();
+        client
+            .put(PutRequest::new(
+                KEY.as_bytes().to_vec(),
+                cfg.cluster_id.to_le_bytes().to_vec(),
+            ))
+            .await
+            .unwrap();
+        node.shutdown().await.unwrap();
+    }
+    fs::rename(first.data_dir.join("wal"), dir.path().join("own")).unwrap();
+    fs::rename(other.data_dir.join("wal"), first.data_dir.join("wal")).unwrap();
+    assert!(cho::server::Checkpoint::capture(&config, KEY).is_err());
+    assert!(ChoNodeHandle::start_node(first).await.is_err());
 }

@@ -10,7 +10,7 @@ Keep the [host reader gate][host] in force. A missing contract, an unknown forma
 
 ## Volume and retention
 
-Keep the WAL, MVCC manifest, writer lock, [immutable segments][images] and local key together. Both encrypted modes seal Raft log payloads. During [state transfer][snapshots] the receiving member seals values with its own key. Verify [the format contract][contract] before opening an existing volume.
+Keep the WAL, MVCC manifest, writer lock, [immutable segments][images] and local key together. Each volume belongs to its original cluster and member. Join a new member with a fresh data directory. Both encrypted modes seal Raft log payloads. During [state transfer][snapshots] the receiving member seals values with its own key. Verify [the format contract][contract] before opening an existing volume.
 
 Budget memory for live values, retained versions, pending writes and pinned snapshots. Use `spill_history` to read checkpointed historical values from the segments. The [optional point cache][config] stores decrypted copies when `l1_cache_max_bytes` is positive. Compact regularly to bound the retained revision window.
 
