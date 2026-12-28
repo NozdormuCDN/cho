@@ -1,8 +1,14 @@
+mod pipeline;
+#[cfg(test)]
+mod tests;
+
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::{Stream, StreamExt, stream};
 use openraft::OptionalSend;
+use openraft::base::{BoxFuture, BoxStream};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
@@ -31,6 +37,7 @@ enum Request {
     Transfer(TransferLeaderRequest<RaftTypes>),
     Snapshot(Vote, Meta, usize),
     Forward(ChoFastRequest),
+    Pipeline,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +53,8 @@ enum Response {
 pub(super) struct Network {
     pub(super) client: Arc<PeerClient>,
     pub(super) cluster: u64,
+    pub(super) inflight: usize,
+    pub(super) progress_timeout: Duration,
 }
 
 pub(super) struct Link {
@@ -67,6 +76,12 @@ impl RaftNetworkFactory<RaftTypes> for Network {
             target,
             urls: node.peer_urls.clone(),
         }
+    }
+
+    async fn new_heartbeat_client(&mut self, target: u64, node: &ClusterMember) -> Link {
+        let mut link = self.new_client(target, node).await;
+        link.net.inflight = 1;
+        link
     }
 }
 
@@ -124,7 +139,7 @@ impl Link {
         req: Request,
         option: RPCOption,
     ) -> Result<VoteResponse<RaftTypes>, Failure> {
-        match self.call(req, &[], option.hard_ttl()).await? {
+        match self.call(req, &[], option.soft_ttl()).await? {
             Response::Vote(resp) => Ok(resp),
             _ => Err(unreachable("invalid vote reply")),
         }
@@ -140,12 +155,29 @@ impl RaftNetworkV2<RaftTypes> for Link {
         option: RPCOption,
     ) -> Result<AppendResult<RaftTypes>, Failure> {
         match self
-            .call(Request::Append(req), &[], option.hard_ttl())
+            .call(Request::Append(req), &[], option.soft_ttl())
             .await?
         {
             Response::Append(resp) => Ok(resp.map_err(Into::into)),
             _ => Err(unreachable("invalid append reply")),
         }
+    }
+
+    fn stream_append<S>(
+        &mut self,
+        input: S,
+        option: RPCOption,
+    ) -> BoxFuture<'_, Result<BoxStream<'_, Result<AppendResult<RaftTypes>, Failure>>, Failure>>
+    where
+        S: Stream<Item = AppendEntriesRequest<RaftTypes>> + OptionalSend + Unpin + 'static,
+    {
+        if self.net.inflight <= 1 {
+            return openraft::network::stream_append_sequential(self, input, option);
+        }
+        Box::pin(async move {
+            let pipe = pipeline::Pipeline::open(self, input, option.soft_ttl()).await?;
+            Ok(stream::try_unfold(pipe, pipeline::Pipeline::advance).boxed())
+        })
     }
 
     async fn vote(
@@ -170,7 +202,7 @@ impl RaftNetworkV2<RaftTypes> for Link {
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<RaftTypes>, Failure> {
         match self
-            .call(Request::Transfer(req), &[], option.hard_ttl())
+            .call(Request::Transfer(req), &[], option.soft_ttl())
             .await?
         {
             Response::Transfer(resp) => Ok(resp),
@@ -196,7 +228,7 @@ impl RaftNetworkV2<RaftTypes> for Link {
                 return Err(unreachable("peer snapshot too large").into());
             }
             let request = Request::Snapshot(vote, snapshot.meta, image.len());
-            match self.call(request, &image, option.hard_ttl()).await? {
+            match self.call(request, &image, option.soft_ttl()).await? {
                 Response::Snapshot(resp) => Ok(resp),
                 _ => Err(unreachable("invalid snapshot reply").into()),
             }
@@ -232,6 +264,21 @@ pub(super) async fn serve_peer(
                 .map_err(io::Error::other)?
                 .map_err(Into::into),
         ),
+        Request::Pipeline => {
+            let input = stream::unfold(recv, |mut stream| async move {
+                let request = read_fast_frame(&mut stream, FRAME).await.ok()??;
+                Some((request, stream))
+            });
+            let mut replies = std::pin::pin!(raft.stream_append(input));
+            while let Some(result) = replies.next().await {
+                let response: StreamAppendResult<RaftTypes> =
+                    result.map_err(io::Error::other)?.map_err(Into::into);
+                write_fast_frame(&mut send, &response, FRAME)
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            return send.finish().map_err(io::Error::other);
+        }
         Request::Transfer(req) => Response::Transfer(
             raft.handle_transfer_leader(req)
                 .await

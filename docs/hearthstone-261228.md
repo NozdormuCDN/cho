@@ -12,6 +12,8 @@ Keep the [host reader gate][host] in force. A missing contract, an unknown forma
 
 Use a separate data directory and peer roster for this experimental writer. The [single-group log][failure] persists the complete vote, committed log identity and purge boundary. The [peer protocol][peer] and [reader epoch][format] require a homogeneous cluster. Start the lowest initial voter to initialize a fresh group. Join subsequent members as learners before promotion.
 
+Set `max_pipeline_inflight` to 1 for the sequential replication control. Higher values use the [bounded replication stream][pipeline]. Heartbeats use independent requests on the shared QUIC connection.
+
 Stop the trial on any failed manifest or checkpoint check. Keep the last qualified cluster as the sole writer until a conversion and its inverse preserve the applied log identity, membership, namespace keys, leases and [retained Watch history][snapshots]. A pre-trial volume cannot recover writes already acknowledged on an incompatible trial volume.
 
 Require a current quorum for [KeepAlive][leases]. Retry an unavailable renewal through the current leader and check the lease and attached keys after a takeover.
@@ -41,4 +43,5 @@ Treat a [persistence or apply failure][failure] as a failed handoff. Preserve th
 [notify]: ../src/bin/cho/notify.rs
 [failure]: ../src/raft/log.rs
 [peer]: ../src/raft/tls.rs
+[pipeline]: ../src/raft/network/pipeline.rs
 [wal]: ../src/storage/wal.rs

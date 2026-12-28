@@ -105,6 +105,8 @@ impl RaftNode {
         .map_err(unavailable)?;
         let network = Network {
             cluster: cfg.cluster_id,
+            inflight: cfg.max_pipeline_inflight.clamp(1, 64),
+            progress_timeout: cfg.election_timeout_max,
             client: peer_client,
         };
         let machine = Machine::open(cfg.node_id, mvcc, cfg.watch_broadcast_capacity)?;

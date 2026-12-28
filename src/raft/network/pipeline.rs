@@ -1,0 +1,139 @@
+use std::collections::VecDeque;
+
+use bytes::Bytes;
+use futures_util::stream::{Fuse, FusedStream};
+use openraft::raft::StreamAppendError;
+use tokio::time::timeout;
+
+use super::{
+    AppendEntriesRequest, AppendResult, Duration, FRAME, Failure, Link, RaftTypes, RecvStream,
+    Request, SendStream, Stream, StreamAppendResult, StreamExt, read_fast_frame, unreachable,
+    write_fast_frame,
+};
+use crate::proto::fast_rpc::{FAST_HEADER_LEN, encode_fast_frame};
+use crate::storage::wal::LogId;
+
+struct Inflight {
+    previous: Option<LogId>,
+    last: Option<LogId>,
+    bytes: usize,
+}
+
+impl Inflight {
+    fn encode(req: &AppendEntriesRequest<RaftTypes>) -> Result<(Self, Bytes), Failure> {
+        let frame = encode_fast_frame(req, FRAME - FAST_HEADER_LEN).map_err(unreachable)?;
+        let item = Self {
+            previous: req.prev_log_id,
+            last: req.last_log_id(),
+            bytes: frame.len(),
+        };
+        Ok((item, frame))
+    }
+}
+
+pub(super) struct Pipeline<'a, S> {
+    peer: &'a Link,
+    url: String,
+    send: SendStream,
+    recv: RecvStream,
+    input: Fuse<S>,
+    waiting: VecDeque<Inflight>,
+    bytes: usize,
+    staged: Option<(Inflight, Bytes)>,
+    rejected: bool,
+}
+
+impl<'a, S> Pipeline<'a, S>
+where
+    S: Stream<Item = AppendEntriesRequest<RaftTypes>> + Unpin,
+{
+    pub(super) async fn open(
+        peer: &'a Link,
+        input: S,
+        deadline: Duration,
+    ) -> Result<Self, Failure> {
+        let (mut send, recv, url) = peer
+            .net
+            .client
+            .open_replication_stream(&peer.urls, deadline)
+            .await
+            .map_err(unreachable)?;
+        let header = (peer.net.cluster, peer.target, Request::Pipeline);
+        timeout(deadline, write_fast_frame(&mut send, &header, FRAME))
+            .await
+            .map_err(unreachable)
+            .and_then(|result| result.map_err(unreachable))
+            .inspect_err(|_| peer.net.client.evict_peer(&url))?;
+        Ok(Self {
+            peer,
+            url,
+            send,
+            recv,
+            input: input.fuse(),
+            waiting: VecDeque::with_capacity(peer.net.inflight),
+            bytes: 0,
+            staged: None,
+            rejected: false,
+        })
+    }
+
+    pub(super) async fn advance(
+        mut self,
+    ) -> Result<Option<(AppendResult<RaftTypes>, Self)>, Failure> {
+        if self.rejected {
+            return Ok(None);
+        }
+        if self.waiting.is_empty() && self.staged.is_none() {
+            let Some(request) = self.input.next().await else {
+                return Ok(None);
+            };
+            self.staged = Some(Inflight::encode(&request)?);
+        }
+        let result = timeout(self.peer.net.progress_timeout, self.next_ack())
+            .await
+            .map_err(unreachable)
+            .and_then(std::convert::identity);
+        if result.is_err() {
+            self.peer.net.client.evict_peer(&self.url);
+        }
+        let ack = result?;
+        self.rejected = ack.is_err();
+        Ok(Some((ack, self)))
+    }
+
+    async fn next_ack(&mut self) -> Result<AppendResult<RaftTypes>, Failure> {
+        let mut reply = std::pin::pin!(read_fast_frame::<_, StreamAppendResult<RaftTypes>>(
+            &mut self.recv,
+            1024
+        ));
+        loop {
+            if let Some((item, frame)) = self
+                .staged
+                .take_if(|(item, _)| self.bytes + item.bytes <= FRAME)
+            {
+                self.send.write_chunk(frame).await.map_err(unreachable)?;
+                self.bytes += item.bytes;
+                self.waiting.push_back(item);
+            }
+            let ready = self.staged.is_none()
+                && self.waiting.len() < self.peer.net.inflight
+                && !self.input.is_terminated();
+            tokio::select! {
+                biased;
+                received = &mut reply => {
+                    let ack = received.map_err(unreachable)?.ok_or_else(|| unreachable("missing replication reply"))?;
+                    let sent = self.waiting.pop_front().ok_or_else(|| unreachable("unsolicited acknowledgement"))?;
+                    self.bytes -= sent.bytes;
+                    match ack {
+                        Ok(log) if log != sent.last => return Err(unreachable("unexpected acknowledged log")),
+                        Err(StreamAppendError::Conflict(log)) if Some(log) != sent.previous => return Err(unreachable("unexpected log conflict")),
+                        _ => return Ok(ack.map_err(Into::into)),
+                    }
+                }
+                request = self.input.next(), if ready => {
+                    self.staged = request.as_ref().map(Inflight::encode).transpose()?;
+                }
+            }
+        }
+    }
+}
