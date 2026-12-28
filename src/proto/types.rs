@@ -89,6 +89,7 @@ pub struct ResponseHeader {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyValue {
     /// Raw key bytes.
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     /// Revision at which this key was most recently created.
     pub create_revision: u64,
@@ -97,6 +98,7 @@ pub struct KeyValue {
     /// Modification count of this key since its most recent creation (`1`-indexed).
     pub version: u64,
     /// Raw value bytes.
+    #[serde(with = "serde_bytes")]
     pub value: Vec<u8>,
     /// Attached lease ID (`0` when no lease is attached).
     pub lease: i64,
@@ -240,8 +242,10 @@ pub struct RangeResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutRequest {
     /// Key bytes to write.
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     /// Value bytes to write.
+    #[serde(with = "serde_bytes")]
     pub value: Vec<u8>,
     /// Optional lease ID to attach (`0` = none).
     pub lease: i64,
@@ -278,8 +282,10 @@ pub struct PutResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteRangeRequest {
     /// Start key (or exact key when `range_end` is empty).
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     /// Exclusive upper bound (`[]` = exact key, `[0]` = `>= key`, else `[key, range_end)`).
+    #[serde(with = "serde_bytes")]
     pub range_end: Vec<u8>,
     /// If `true`, returns all deleted [`KeyValue`] records in [`DeleteRangeResponse::prev_kvs`].
     pub prev_kv: bool,
@@ -353,8 +359,10 @@ pub enum CompareOp {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxnCompare {
     /// Key (or range start when `range_end` is non-empty) to inspect.
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     /// Optional range upper bound (`[]` for single key).
+    #[serde(with = "serde_bytes")]
     pub range_end: Vec<u8>,
     /// Attribute of [`KeyValue`] to compare.
     pub target: CompareTarget,
@@ -363,6 +371,7 @@ pub struct TxnCompare {
     /// Target integer value when `target` is `Version`, `Create`, or `Mod`.
     pub int_value: u64,
     /// Target byte slice when `target` is `Value`.
+    #[serde(with = "serde_bytes")]
     pub byte_value: Vec<u8>,
 }
 
@@ -770,6 +779,7 @@ pub struct SnapshotChunk {
     /// Remaining bytes after this chunk (`0` on the final chunk).
     pub remaining_bytes: u64,
     /// Raw snapshot slice.
+    #[serde(with = "serde_bytes")]
     pub blob: Vec<u8>,
 }
 
@@ -842,7 +852,7 @@ pub enum ChoFastResponse {
     /// `Status` result.
     Status(MaintenanceStatus),
     /// `Snapshot` image bytes.
-    Snapshot(Vec<u8>),
+    Snapshot(#[serde(with = "serde_bytes")] Vec<u8>),
     /// Streaming `Watch` item.
     WatchItem(WatchStreamItem),
     /// Structured error (including `NotLeader` redirect metadata and `Compacted`).

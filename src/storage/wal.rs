@@ -109,6 +109,7 @@ pub struct WalLogEntry {
     /// Raft term when the entry was proposed.
     pub term: u64,
     /// Serialized `RaftCommand` payload bytes.
+    #[serde(with = "serde_bytes")]
     pub payload: Vec<u8>,
 }
 
@@ -478,17 +479,8 @@ impl RegionWal {
                         .seal_bound(&entry.index.to_le_bytes(), &Zeroizing::new(plain))?,
                 )
             };
-            let frame = encode_frame(
-                kind,
-                entry.index,
-                u32::try_from(entry.term & 0xFFFF_FFFF).unwrap_or(0),
-                &encoded_payload,
-            )?;
-            self.reserve_frame(w, frame.len())?;
-            let rel_offset = u64::try_from(w.write_buf.len()).unwrap_or(0);
-            let total_len = u32::try_from(frame.len())
-                .map_err(|_| StorageError::InvalidArgument("WAL entry exceeds u32".to_owned()))?;
-            w.write_buf.extend_from_slice(&frame);
+            let (rel_offset, total_len) =
+                self.stage_frame(w, kind, entry.index, entry.term, &encoded_payload)?;
             w.staged_entries.push(StagedEntryMeta {
                 index: entry.index,
                 term: entry.term,
@@ -499,14 +491,13 @@ impl RegionWal {
 
         if let Some(hs) = hard_state {
             let encoded_hs = postcard::to_stdvec(&(self.index.read().owner, hs))?;
-            let frame = encode_frame(
+            self.stage_frame(
+                w,
                 RECORD_HARD_STATE,
                 hs.term(),
-                u32::try_from(hs.commit_index() & 0xFFFF_FFFF).unwrap_or(0),
+                hs.commit_index(),
                 &encoded_hs,
             )?;
-            self.reserve_frame(w, frame.len())?;
-            w.write_buf.extend_from_slice(&frame);
             w.staged_hard_state = Some(hs);
         }
         Ok(())
@@ -586,9 +577,7 @@ impl RegionWal {
                     "cannot truncate a committed WAL entry".to_owned(),
                 ));
             }
-            let frame = encode_frame(RECORD_TRUNCATE_FROM, from_index, 0, &[])?;
-            self.reserve_frame(w, frame.len())?;
-            w.write_buf.extend_from_slice(&frame);
+            self.stage_frame(w, RECORD_TRUNCATE_FROM, from_index, 0, &[])?;
             self.flush_locked(w)?;
             let _ = self.index.write().entries.split_off(&from_index);
             Ok(())
@@ -701,7 +690,17 @@ impl RegionWal {
             .saturating_mul(self.segment_size_bytes)
     }
 
-    fn reserve_frame(&self, w: &mut WalWriterState, size: usize) -> Result<(), StorageError> {
+    fn stage_frame(
+        &self,
+        w: &mut WalWriterState,
+        kind: u8,
+        index_or_term: u64,
+        aux: u64,
+        payload: &[u8],
+    ) -> Result<(u64, u32), StorageError> {
+        let size = WAL_HEADER_LEN + payload.len();
+        let total_len = u32::try_from(size)
+            .map_err(|_| StorageError::InvalidArgument("WAL frame exceeds u32".to_owned()))?;
         let end = w
             .active_offset
             .saturating_add(w.write_buf.len() as u64)
@@ -712,7 +711,21 @@ impl RegionWal {
                 self.rotate_segment_locked(w)?;
             }
         }
-        Ok(())
+        let out = &mut w.write_buf;
+        let offset = out.len();
+        out.reserve(size);
+        out.extend_from_slice(&WAL_MAGIC);
+        out.extend_from_slice(&[0; 4]);
+        out.push(kind);
+        out.extend_from_slice(&[0; 3]);
+        out.extend_from_slice(&payload.len().to_le_bytes()[..4]);
+        out.extend_from_slice(&index_or_term.to_le_bytes());
+        out.extend_from_slice(&aux.to_le_bytes()[..4]);
+        debug_assert_eq!(out.len() - offset, WAL_HEADER_LEN);
+        out.extend_from_slice(payload);
+        let crc = crc32fast::hash(&out[offset + 8..]);
+        out[offset + 4..offset + 8].copy_from_slice(&crc.to_le_bytes());
+        Ok((offset as u64, total_len))
     }
 
     fn sync_directory(&self) -> Result<(), StorageError> {
@@ -850,32 +863,6 @@ pub(crate) fn list_segment_ids(dir: &Path) -> Result<Vec<u64>, StorageError> {
         }
     }
     Ok(ids)
-}
-
-fn encode_frame(
-    kind: u8,
-    index_or_term: u64,
-    aux_u32: u32,
-    payload: &[u8],
-) -> Result<Vec<u8>, StorageError> {
-    let payload_len = u32::try_from(payload.len())
-        .map_err(|_| StorageError::InvalidArgument("WAL payload exceeds u32".to_owned()))?;
-    let mut out = Vec::with_capacity(WAL_HEADER_LEN + payload.len());
-    out.extend_from_slice(&WAL_MAGIC);
-    out.extend_from_slice(&[0u8; 4]); // CRC32 placeholder
-    out.push(kind);
-    out.extend_from_slice(&[0u8; 3]); // reserved
-    out.extend_from_slice(&payload_len.to_le_bytes());
-    out.extend_from_slice(&index_or_term.to_le_bytes());
-    out.extend_from_slice(&aux_u32.to_le_bytes());
-    debug_assert_eq!(out.len(), WAL_HEADER_LEN);
-    out.extend_from_slice(payload);
-
-    let mut hasher = Crc32::new();
-    hasher.update(&out[8..]);
-    let crc = hasher.finalize();
-    out[4..8].copy_from_slice(&crc.to_le_bytes());
-    Ok(out)
 }
 
 fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {

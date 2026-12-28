@@ -121,6 +121,7 @@ pub struct MvccSnapshotData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotKeyVersion {
     /// Raw user key.
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     /// Key creation revision.
     pub create_revision: u64,
@@ -133,6 +134,7 @@ pub struct SnapshotKeyVersion {
     /// Whether this record is a deletion tombstone.
     pub is_tombstone: bool,
     /// Decrypted value bytes (empty on tombstones).
+    #[serde(with = "serde_bytes")]
     pub plaintext_value: Vec<u8>,
 }
 

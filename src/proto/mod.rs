@@ -253,6 +253,26 @@ mod tests {
     }
 
     #[test]
+    fn bulk_put_keeps_the_wire_format_and_emits_the_value_in_one_slice() {
+        struct LongestSlice(usize);
+        impl Extend<u8> for LongestSlice {
+            fn extend<I: IntoIterator<Item = u8>>(&mut self, bytes: I) {
+                self.0 = self.0.max(bytes.into_iter().count());
+            }
+        }
+        let put = PutRequest::new(b"k", vec![0xab; 4096]);
+        let mut expected = vec![1, b'k', 0x80, 0x20];
+        expected.extend_from_slice(&put.value);
+        expected.extend_from_slice(&[0; 4]);
+        assert_eq!(postcard::from_bytes::<PutRequest>(&expected).unwrap(), put);
+        let frame = encode_fast_frame(&put, expected.len()).unwrap();
+        assert_eq!(&frame[fast_rpc::FAST_HEADER_LEN..], expected);
+        assert!(encode_fast_frame(&put, expected.len() - 1).is_err());
+        let longest = postcard::to_extend(&put, LongestSlice(0)).unwrap();
+        assert_eq!(longest.0, put.value.len());
+    }
+
+    #[test]
     fn postcard_fast_frame_roundtrip_and_stream_decoder() {
         let req = ChoFastRequest::Put(PutRequest::new(b"/k".to_vec(), b"v".to_vec()));
         let frame = encode_fast_frame(&req, DEFAULT_MAX_FAST_FRAME_BYTES).unwrap();
