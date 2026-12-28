@@ -1,4 +1,4 @@
-use super::{RangeOptions, RangeRequest};
+use super::{RangeOptions, RangeRequest, WatchCreateRequest, WatchFilters};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Serialize, Deserialize)]
@@ -57,6 +57,37 @@ impl<'de> Deserialize<'de> for RangeRequest {
             keys_only,
             count_only,
             options,
+        })
+    }
+}
+
+impl Serialize for WatchCreateRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            &self.key,
+            &self.range_end,
+            self.start_revision,
+            self.progress_notify,
+            Flag::new(self.prev_kv, self.filters),
+            self.watch_id,
+        )
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WatchCreateRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (key, range_end, start_revision, progress_notify, projection, watch_id) =
+            <(_, _, _, _, Flag<WatchFilters>, _)>::deserialize(deserializer)?;
+        let (prev_kv, filters) = projection.into_parts();
+        Ok(Self {
+            key,
+            range_end,
+            start_revision,
+            progress_notify,
+            filters,
+            prev_kv,
+            watch_id,
         })
     }
 }

@@ -507,6 +507,84 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_watch_order_and_previous_values_survive_compaction_and_resealing() {
+        let dir = tempdir().unwrap();
+        let open = |name: &str, key: u8| {
+            let mut config = MvccConfig::new(dir.path().join(name), 42);
+            config.encrypt_mode = EncryptMode::AllValues;
+            config.encryption_key = Some([key; 32]);
+            RedbMvccEngine::open(config, Arc::default()).unwrap()
+        };
+        let source = open("leader", 7);
+        let put = |key: u8, value: u8| PutRequest::new(vec![key], vec![value; 80]);
+        let mut live = Vec::new();
+        for (i, ops) in [
+            vec![TxnOp::Put(put(b'z', 1)), TxnOp::Put(put(b'a', 2))],
+            vec![
+                TxnOp::DeleteRange(DeleteRangeRequest::point(vec![b'z'])),
+                TxnOp::Put(put(b'a', 3)),
+            ],
+            vec![
+                TxnOp::Put(put(b'z', 4)),
+                TxnOp::DeleteRange(DeleteRangeRequest::point(vec![b'a'])),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = TxnRequest {
+                success: ops,
+                ..TxnRequest::default()
+            };
+            let (_, batch) = source.apply_txn(i as u64 + 1, 1, 1, &req).unwrap();
+            live.push(batch.unwrap());
+        }
+        assert_eq!(source.changes_in_revision_range(2, 4).unwrap(), live);
+        for floor in 2..=3 {
+            source
+                .apply_compact(
+                    floor + 2,
+                    1,
+                    1,
+                    &CompactRequest {
+                        revision: floor,
+                        physical: true,
+                    },
+                )
+                .unwrap();
+            let image = postcard::to_stdvec(&source.export_snapshot().unwrap()).unwrap();
+            let restored = open(&format!("replica-{floor}"), 8);
+            restored
+                .install_snapshot(&postcard::from_bytes(&image).unwrap())
+                .unwrap();
+            assert_eq!(
+                restored.changes_in_revision_range(floor, 4).unwrap(),
+                live[usize::try_from(floor - 2).unwrap()..]
+            );
+            for revision in floor..=4 {
+                let req = RangeRequest {
+                    key: vec![0],
+                    range_end: vec![0],
+                    revision,
+                    ..RangeRequest::default()
+                };
+                assert_eq!(
+                    source.range(&req, 1, 1).unwrap(),
+                    restored.range(&req, 1, 1).unwrap()
+                );
+            }
+            assert!(matches!(
+                restored.changes_in_revision_range(floor - 1, 4),
+                Err(StorageError::Compacted { .. })
+            ));
+            assert_eq!(
+                restored.export_snapshot().unwrap(),
+                source.export_snapshot().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn restoring_a_foreign_or_older_snapshot_preserves_committed_state() {
         let tmp = tempdir().unwrap();
         let db = RedbMvccEngine::open(

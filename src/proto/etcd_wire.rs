@@ -972,6 +972,13 @@ impl ProtoMessage for WatchCreateRequest {
         encode_bytes_if_nonempty(2, &self.range_end, out);
         encode_u64_if_nonzero(3, self.start_revision, out);
         encode_bool_if_true(4, self.progress_notify, out);
+        let filters: &[u8] = match (self.filters.no_put, self.filters.no_delete) {
+            (false, false) => &[],
+            (true, false) => &[0],
+            (false, true) => &[1],
+            (true, true) => &[0, 1],
+        };
+        encode_bytes_if_nonempty(5, filters, out);
         encode_bool_if_true(6, self.prev_kv, out);
         encode_i64_if_nonzero(7, self.watch_id, out);
     }
@@ -997,6 +1004,23 @@ impl ProtoMessage for WatchCreateRequest {
                 4 => {
                     expect_wire(wt, WIRE_VARINT)?;
                     msg.progress_notify = decode_varint(buf, &mut pos)? != 0;
+                }
+                5 => {
+                    let mut exclude = |filter| match filter {
+                        0 => msg.filters.no_put = true,
+                        1 => msg.filters.no_delete = true,
+                        _ => {}
+                    };
+                    if wt == WIRE_LEN {
+                        let packed = read_len_slice(buf, &mut pos)?;
+                        let mut offset = 0;
+                        while offset < packed.len() {
+                            exclude(decode_varint(packed, &mut offset)?);
+                        }
+                    } else {
+                        expect_wire(wt, WIRE_VARINT)?;
+                        exclude(decode_varint(buf, &mut pos)?);
+                    }
                 }
                 6 => {
                     expect_wire(wt, WIRE_VARINT)?;

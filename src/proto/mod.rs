@@ -16,8 +16,8 @@ pub use types::{
     MemberPromoteRequest, MemberPromoteResponse, MemberRemoveRequest, MemberRemoveResponse,
     PutRequest, PutResponse, RangeOptions, RangeRequest, RangeResponse, ResponseHeader,
     SnapshotChunk, SortOrder, SortTarget, TxnCompare, TxnOp, TxnOpResponse, TxnRequest,
-    TxnResponse, WatchCreateRequest, WatchEvent, WatchEventKind, WatchRequest, WatchStreamItem,
-    key_in_range, prefix_range_end,
+    TxnResponse, WatchCreateRequest, WatchEvent, WatchEventKind, WatchFilters, WatchRequest,
+    WatchStreamItem, key_in_range, prefix_range_end,
 };
 
 #[cfg(test)]
@@ -55,6 +55,29 @@ mod tests {
         );
         for unknown in [[40, 3], [48, 5]] {
             assert!(RangeRequest::decode_proto(&unknown).is_err());
+        }
+    }
+
+    #[test]
+    fn watch_filter_packed_and_unpacked_native_round_trip() {
+        let old = [1, b'k', 0, 2, 0, 1, 10];
+        let plain: WatchCreateRequest = postcard::from_bytes(&old).unwrap();
+        assert_eq!(postcard::to_stdvec(&plain).unwrap(), old);
+        for filters in [vec![0], vec![1], vec![0, 1]] {
+            let mut wire = vec![10, 1, b'k', 42, u8::try_from(filters.len()).unwrap()];
+            wire.extend_from_slice(&filters);
+            let req = WatchCreateRequest::decode_proto(&wire).unwrap();
+            assert_eq!(req.to_proto_bytes(), wire);
+            let mut unpacked = vec![10, 1, b'k'];
+            for filter in filters {
+                unpacked.extend_from_slice(&[40, filter]);
+            }
+            assert_eq!(WatchCreateRequest::decode_proto(&unpacked).unwrap(), req);
+            let native = postcard::to_stdvec(&req).unwrap();
+            assert_eq!(
+                postcard::from_bytes::<WatchCreateRequest>(&native).unwrap(),
+                req
+            );
         }
     }
 
@@ -147,6 +170,7 @@ mod tests {
             range_end: prefix_range_end(b"/registry/"),
             start_revision: 10,
             progress_notify: true,
+            filters: crate::proto::WatchFilters::default(),
             prev_kv: true,
             watch_id: 5,
         });

@@ -582,14 +582,25 @@ impl ChoClient {
         start_revision: u64,
         prev_kv: bool,
     ) -> Result<ChoWatchStream, ChoClientError> {
-        let create = WatchCreateRequest {
+        self.watch_request(WatchCreateRequest {
             key,
             range_end,
             start_revision,
             progress_notify: false,
+            filters: crate::proto::WatchFilters::default(),
             prev_kv,
             watch_id: 0,
-        };
+        })
+        .await
+    }
+
+    #[doc = "Opens a filtered watch with the supplied revision and delivery options."]
+    #[doc = "# Errors"]
+    #[doc = "Returns the endpoint error when the watch cannot be opened."]
+    pub async fn watch_request(
+        &self,
+        create: WatchCreateRequest,
+    ) -> Result<ChoWatchStream, ChoClientError> {
         match &*self.backend {
             TransportBackend::Unix { socket_path } => Self::watch_unix(socket_path, create).await,
             TransportBackend::Tls { pool } => Self::watch_tls(pool, create).await,

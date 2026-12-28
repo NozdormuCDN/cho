@@ -518,7 +518,7 @@ pub struct WatchEvent {
 }
 
 /// `etcdserverpb.WatchCreateRequest`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WatchCreateRequest {
     /// Start key (or exact key when `range_end` is empty).
     pub key: Vec<u8>,
@@ -528,10 +528,21 @@ pub struct WatchCreateRequest {
     pub start_revision: u64,
     /// Request periodic progress notifications.
     pub progress_notify: bool,
+    #[doc = "Event kinds excluded from live and historical delivery."]
+    pub filters: WatchFilters,
     /// Populate [`WatchEvent::prev_kv`] on updates and deletes.
     pub prev_kv: bool,
     /// Optional client-requested watch ID (`0` = server auto-assigns).
     pub watch_id: i64,
+}
+
+#[doc = "Server-side etcd watch exclusion filters."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFilters {
+    #[doc = "Suppress put events."]
+    pub no_put: bool,
+    #[doc = "Suppress delete events."]
+    pub no_delete: bool,
 }
 
 /// Bidirectional `etcdserverpb.WatchRequest` union frame.

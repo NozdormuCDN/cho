@@ -5,7 +5,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use crate::proto::{ResponseHeader, WatchCreateRequest, WatchEvent, WatchStreamItem, key_in_range};
+use crate::proto::{
+    ResponseHeader, WatchCreateRequest, WatchEvent, WatchEventKind, WatchStreamItem, key_in_range,
+};
 use crate::storage::{CommittedWatchBatch, RedbMvccEngine, StorageError};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -286,17 +288,25 @@ where
 }
 
 fn filter_events(events: &[WatchEvent], req: &WatchCreateRequest) -> Vec<WatchEvent> {
-    let mut out = Vec::new();
-    for ev in events {
-        if key_in_range(&ev.kv.key, &req.key, &req.range_end) {
-            let mut cloned = ev.clone();
-            if !req.prev_kv {
-                cloned.prev_kv = None;
-            }
-            out.push(cloned);
-        }
-    }
-    out
+    events
+        .iter()
+        .filter(|event| {
+            let excluded = match event.kind {
+                WatchEventKind::Put => req.filters.no_put,
+                WatchEventKind::Delete => req.filters.no_delete,
+            };
+            !excluded && key_in_range(&event.kv.key, &req.key, &req.range_end)
+        })
+        .map(|event| WatchEvent {
+            kind: event.kind,
+            kv: event.kv.clone(),
+            prev_kv: if req.prev_kv {
+                event.prev_kv.clone()
+            } else {
+                None
+            },
+        })
+        .collect()
 }
 
 fn make_compacted_cancel(

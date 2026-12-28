@@ -195,6 +195,7 @@ mod tests {
             range_end: prefix_range_end(b"/k/"),
             start_revision: 2,
             progress_notify: false,
+            filters: crate::proto::WatchFilters::default(),
             prev_kv: true,
             watch_id: 7,
         });
