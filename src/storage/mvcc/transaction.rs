@@ -325,7 +325,6 @@ impl RedbMvccEngine {
                         &tbl,
                         r_req,
                         target_rev,
-                        cur_vis,
                         ResponseHeader::default(),
                     )?;
                     responses.push(TxnOpResponse::Range(resp));
@@ -410,7 +409,6 @@ impl RedbMvccEngine {
                 let range_resp = self.scan_table_at_revision(
                     &tbl,
                     &req,
-                    visible_rev,
                     visible_rev,
                     ResponseHeader::default(),
                 )?;

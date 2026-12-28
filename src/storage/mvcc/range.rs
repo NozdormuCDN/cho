@@ -1,10 +1,10 @@
 use super::{
     KEY_REVS_TABLE, META_TABLE, PersistedMeta, RedbMvccEngine, StoredVersionRecord,
-    decode_composite_key, encode_composite_key,
+    encode_composite_key,
+    key::{decode_user_key, split_composite_key},
 };
 use crate::proto::{
     KeyValue, RangeOptions, RangeRequest, RangeResponse, ResponseHeader, SortOrder, SortTarget,
-    key_in_range,
 };
 use crate::storage::{RangeFlightKey, StorageError};
 use redb::{ReadableDatabase, ReadableTable};
@@ -48,6 +48,7 @@ struct Page<'a> {
     response: RangeResponse,
     limit: usize,
     materialize: usize,
+    defer_values: bool,
 }
 
 impl<'a> Page<'a> {
@@ -80,6 +81,7 @@ impl<'a> Page<'a> {
             },
             limit,
             materialize,
+            defer_values: !req.keys_only && opts.target != SortTarget::Value && materialize > limit,
         }
     }
 
@@ -96,7 +98,7 @@ impl<'a> Page<'a> {
     }
 
     fn needs_value(&self) -> bool {
-        !self.req.keys_only || self.req.options.target == SortTarget::Value
+        !self.defer_values && (!self.req.keys_only || self.req.options.target == SortTarget::Value)
     }
 
     fn finish(mut self) -> RangeResponse {
@@ -176,7 +178,7 @@ impl RedbMvccEngine {
         let tbl = rtxn
             .open_table(KEY_REVS_TABLE)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let resp = self.scan_table_at_revision(&tbl, req, target_rev, cur_rev, header)?;
+        let resp = self.scan_table_at_revision(&tbl, req, target_rev, header)?;
 
         if let (Some(generation), Some(kv)) = (fill_generation, resp.kvs.first()) {
             self.cache.fill(kv, generation);
@@ -216,7 +218,7 @@ impl RedbMvccEngine {
                 let table = rtxn
                     .open_table(KEY_REVS_TABLE)
                     .map_err(|e| StorageError::Redb(e.to_string()))?;
-                self.scan_table_at_revision(&table, &req, target, head, ResponseHeader::default())
+                self.scan_table_at_revision(&table, &req, target, ResponseHeader::default())
             })
             .await?;
         response.header = self.make_header(member_id, raft_term, head);
@@ -228,12 +230,13 @@ impl RedbMvccEngine {
         tbl: &T,
         req: &RangeRequest,
         target_rev: u64,
-        _head_rev: u64,
         header: ResponseHeader,
     ) -> Result<RangeResponse, StorageError>
     where
         T: ReadableTable<&'static [u8], &'static [u8]>,
     {
+        const SEEK_AFTER: usize = 8;
+
         if req.range_end.is_empty() {
             let found = self.cipher.lookup_key_at_rev(
                 tbl,
@@ -244,81 +247,83 @@ impl RedbMvccEngine {
             return Ok(req.point_response(header, found));
         }
 
-        // Multi-key range scan `[req.key, req.range_end)` using O(log N) distinct-key leapfrogging.
-        let mut lower = Bound::Included(encode_composite_key(&req.key, u64::MAX));
-        let upper_vec = if req.range_end == [0] {
-            None
-        } else {
-            Some(encode_composite_key(&req.range_end, u64::MAX))
+        let start = encode_composite_key(&req.key, target_rev);
+        let end = (req.range_end != [0]).then(|| encode_composite_key(&req.range_end, u64::MAX));
+        let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let scan = |lower: Bound<&[u8]>| {
+            tbl.range::<&[u8]>((lower, upper))
+                .map_err(|e| StorageError::Redb(e.to_string()))
         };
-
+        let mut iter = scan(Bound::Included(start.as_slice()))?;
+        let mut previous = Vec::new();
+        let mut resolved = false;
+        let mut skipped = 0;
         let mut page = Page::new(req, header);
-        loop {
-            let upper_bound = match &upper_vec {
-                Some(u) => Bound::Excluded(u.as_slice()),
-                None => Bound::Unbounded,
-            };
-            let lower_bound = match &lower {
-                Bound::Included(v) => Bound::Included(v.as_slice()),
-                Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-                Bound::Unbounded => Bound::Unbounded,
-            };
-
-            let next_head = {
-                let mut iter = tbl
-                    .range::<&[u8]>((lower_bound, upper_bound))
-                    .map_err(|e| StorageError::Redb(e.to_string()))?;
-                match iter.next() {
-                    Some(res) => {
-                        let (ck, cv) = res.map_err(|e| StorageError::Redb(e.to_string()))?;
-                        Some((ck.value().to_vec(), cv.value().to_vec()))
-                    }
-                    None => None,
-                }
-            };
-            let Some((comp_key_bytes, val_bytes)) = next_head else {
-                break;
-            };
-            let (cur_key, head_entry_rev) = decode_composite_key(&comp_key_bytes)?;
-
-            if !key_in_range(&cur_key, &req.key, &req.range_end) {
-                break;
+        while let Some(item) = iter.next() {
+            let (key, record) = item.map_err(|e| StorageError::Redb(e.to_string()))?;
+            let (escaped, revision) = split_composite_key(key.value())?;
+            if previous != escaped {
+                previous.clear();
+                previous.extend_from_slice(escaped);
+                resolved = false;
+                skipped = 0;
             }
-
-            if head_entry_rev <= target_rev {
-                let rec: StoredVersionRecord = postcard::from_bytes(&val_bytes)?;
-                if !rec.is_tombstone && page.wants(rec.create_revision, head_entry_rev) {
-                    let value = if page.needs_value() {
-                        self.cipher
-                            .open(&cur_key, head_entry_rev, &rec.envelope_value)?
-                            .to_vec()
+            if resolved || revision > target_rev {
+                skipped += 1;
+                if skipped == SEEK_AFTER {
+                    let seek = encode_composite_key(
+                        &decode_user_key(escaped)?,
+                        if resolved { 0 } else { target_rev },
+                    );
+                    iter = scan(if resolved {
+                        Bound::Excluded(&seek)
                     } else {
-                        Vec::new()
-                    };
-                    page.response.kvs.push(KeyValue {
-                        key: cur_key.clone(),
-                        create_revision: rec.create_revision,
-                        mod_revision: head_entry_rev,
-                        version: rec.version,
-                        value,
-                        lease: rec.lease,
-                    });
+                        Bound::Included(&seek)
+                    })?;
+                    skipped = 0;
                 }
-            } else if let Some(kv) = self.cipher.lookup_key_at_rev(
-                tbl,
-                &cur_key,
-                target_rev,
-                !page.needs_value() || page.response.kvs.len() >= page.materialize,
-            )? && page.wants(kv.create_revision, kv.mod_revision)
-            {
-                page.response.kvs.push(kv);
+                continue;
             }
-
-            // Leapfrog past all older historical versions of `cur_key` in O(log N)!
-            lower = Bound::Excluded(encode_composite_key(&cur_key, 0));
+            resolved = true;
+            let version: StoredVersionRecord<&[u8]> = postcard::from_bytes(record.value())?;
+            if version.is_tombstone || !page.wants(version.create_revision, revision) {
+                continue;
+            }
+            let key = decode_user_key(escaped)?;
+            let value = if page.needs_value() {
+                std::mem::take(&mut *self.cipher.open(&key, revision, version.envelope_value)?)
+            } else {
+                Vec::new()
+            };
+            page.response.kvs.push(KeyValue {
+                key,
+                create_revision: version.create_revision,
+                mod_revision: revision,
+                version: version.version,
+                lease: version.lease,
+                value,
+            });
         }
-
-        Ok(page.finish())
+        let deferred = page.defer_values;
+        let mut result = page.finish();
+        if deferred {
+            for kv in &mut result.kvs {
+                let key = encode_composite_key(&kv.key, kv.mod_revision);
+                let guard = tbl
+                    .get(key.as_slice())
+                    .map_err(|e| StorageError::Redb(e.to_string()))?
+                    .ok_or_else(|| {
+                        StorageError::Integrity("missing selected MVCC version".to_owned())
+                    })?;
+                let record: StoredVersionRecord<&[u8]> = postcard::from_bytes(guard.value())?;
+                kv.value = std::mem::take(&mut *self.cipher.open(
+                    &kv.key,
+                    kv.mod_revision,
+                    record.envelope_value,
+                )?);
+            }
+        }
+        Ok(result)
     }
 }
 #[cfg(test)]
@@ -330,6 +335,157 @@ mod tests {
     use crate::storage::{EncryptMode, MvccConfig};
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[test]
+    fn range_only_opens_values_required_for_ordering_or_projection() {
+        let dir = tempdir().unwrap();
+        let mut config = MvccConfig::new(dir.path().join("db"), 42);
+        config.encrypt_mode = EncryptMode::AllValues;
+        config.encryption_key = Some([17; 32]);
+        let db = RedbMvccEngine::open(config, Arc::default()).unwrap();
+        for key in [1, 2, 3, 1] {
+            db.apply_put(0, 1, 1, &PutRequest::new(vec![key], vec![key; 512]))
+                .unwrap();
+        }
+        db.corrupt_raw_version_for_test(&[1], 2, &[1], 2, true);
+        let mut req = RangeRequest {
+            key: vec![1],
+            range_end: vec![0],
+            revision: 4,
+            limit: 1,
+            ..Default::default()
+        };
+        req.options.min_mod_revision = 3;
+        let result = db.range(&req, 1, 1).unwrap();
+        assert_eq!(
+            (result.count, result.more, result.kvs[0].key.clone()),
+            (3, true, vec![2])
+        );
+        req.options.min_mod_revision = 0;
+        req.options.order = SortOrder::Descend;
+        for target in [SortTarget::Key, SortTarget::Mod, SortTarget::Create] {
+            req.options.target = target;
+            let result = db.range(&req, 1, 1).unwrap();
+            assert_eq!(result.kvs[0].value, vec![3; 512]);
+        }
+        req.options.target = SortTarget::Value;
+        assert!(matches!(
+            db.range(&req, 1, 1),
+            Err(StorageError::Integrity(_))
+        ));
+        req.count_only = true;
+        assert_eq!(db.range(&req, 1, 1).unwrap().count, 3);
+        req.count_only = false;
+        req.keys_only = true;
+        req.options = RangeOptions::default();
+        assert_eq!(db.range(&req, 1, 1).unwrap().kvs[0].key, vec![1]);
+        req.keys_only = false;
+        assert!(matches!(
+            db.range(&req, 1, 1),
+            Err(StorageError::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn range_binary_history_and_pinned_snapshot_survive_concurrent_pruning() {
+        use crate::proto::{CompactRequest, DeleteRangeRequest};
+        let dir = tempdir().unwrap();
+        let mut config = MvccConfig::new(dir.path().join("db"), 42);
+        config.encrypt_mode = EncryptMode::AllValues;
+        config.encryption_key = Some([71; 32]);
+        let db = RedbMvccEngine::open(config, Arc::default()).unwrap();
+        let keys = [
+            vec![0],
+            vec![0, 0],
+            vec![0, 1],
+            vec![1],
+            vec![1, 0],
+            vec![1, 255],
+            vec![255],
+            vec![255, 255],
+        ];
+        let put = |idx: usize, v| {
+            db.apply_put(0, 1, 1, &PutRequest::new(keys[idx].clone(), vec![v; 64]))
+                .unwrap();
+        };
+        for idx in 0..keys.len() {
+            put(idx, 1);
+        }
+        let first = db.current_revision();
+        for v in 2..=130 {
+            put(3, v);
+        }
+        db.apply_delete_range(0, 1, 1, &DeleteRangeRequest::point(keys[4].clone()))
+            .unwrap();
+        let deleted = db.current_revision();
+        put(4, 11);
+        for v in 131..=251 {
+            put(3, v);
+        }
+        let head = db.current_revision();
+        for (revision, size, expected) in [(first, 8, 1), (deleted, 7, 130), (head, 8, 251)] {
+            let mut req = RangeRequest {
+                key: vec![0],
+                range_end: vec![0],
+                revision,
+                limit: 2,
+                ..Default::default()
+            };
+            let mut seen = Vec::new();
+            loop {
+                let page = db.range(&req, 1, 1).unwrap();
+                assert_eq!(page.count, size - seen.len() as u64);
+                assert_eq!(page.more, page.count > 2);
+                seen.extend(page.kvs);
+                if !page.more {
+                    break;
+                }
+                req.key = seen.last().unwrap().key.clone();
+                req.key.push(0);
+            }
+            assert_eq!(seen[3].value, vec![expected; 64]);
+            assert_eq!(
+                seen.iter().map(|kv| &kv.key).collect::<Vec<_>>(),
+                keys.iter()
+                    .filter(|key| revision != deleted || **key != keys[4])
+                    .collect::<Vec<_>>()
+            );
+        }
+        let read = db.db.begin_read().unwrap();
+        let table = read.open_table(KEY_REVS_TABLE).unwrap();
+        let request = RangeRequest {
+            key: vec![0],
+            range_end: vec![0],
+            revision: first,
+            ..Default::default()
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                db.apply_compact(
+                    0,
+                    1,
+                    1,
+                    &CompactRequest {
+                        revision: head,
+                        physical: true,
+                    },
+                )
+                .unwrap();
+                while db.compact_step(7).unwrap() > 0 {}
+            });
+            for _ in 0..16 {
+                let pinned = db
+                    .scan_table_at_revision(&table, &request, first, ResponseHeader::default())
+                    .unwrap();
+                assert_eq!(pinned.kvs.len(), 8);
+                assert!(pinned.kvs.iter().all(|kv| kv.value == vec![1; 64]));
+            }
+        });
+        assert!(matches!(
+            db.range(&request, 1, 1),
+            Err(StorageError::Compacted { .. })
+        ));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn range_options_preserve_count_and_separate_concurrent_snapshots() {

@@ -266,15 +266,15 @@ impl ValueCipher {
             return Ok(None);
         };
         let (ck, cv) = first.map_err(|e| StorageError::Redb(e.to_string()))?;
-        let (_, mod_rev) = decode_composite_key(ck.value())?;
-        let rec: StoredVersionRecord = postcard::from_bytes(cv.value())?;
+        let (_, mod_rev) = key::split_composite_key(ck.value())?;
+        let rec: StoredVersionRecord<&[u8]> = postcard::from_bytes(cv.value())?;
         if rec.is_tombstone {
             return Ok(None);
         }
         let value = if keys_only {
             Vec::new()
         } else {
-            (*self.open(key, mod_rev, &rec.envelope_value)?).clone()
+            std::mem::take(&mut *self.open(key, mod_rev, rec.envelope_value)?)
         };
         Ok(Some(KeyValue {
             key: key.to_vec(),
@@ -325,12 +325,12 @@ impl PersistedMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct StoredVersionRecord {
+struct StoredVersionRecord<V = Vec<u8>> {
     create_revision: u64,
     version: u64,
     lease: i64,
     is_tombstone: bool,
-    envelope_value: Vec<u8>,
+    envelope_value: V,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1042,7 +1042,6 @@ impl RedbMvccEngine {
                 &key_tbl,
                 &scan_req,
                 visible_rev,
-                visible_rev,
                 ResponseHeader::default(),
             )?
             .kvs
@@ -1075,7 +1074,7 @@ impl RedbMvccEngine {
                 }
             }
 
-            let tomb = StoredVersionRecord {
+            let tomb: StoredVersionRecord = StoredVersionRecord {
                 create_revision: 0,
                 version: 0,
                 lease: 0,
@@ -1241,7 +1240,7 @@ impl RedbMvccEngine {
                     .map_err(|e| StorageError::Redb(e.to_string()))?
                 {
                     let (ck, cv) = entry.map_err(|e| StorageError::Redb(e.to_string()))?;
-                    let rec: StoredVersionRecord = postcard::from_bytes(cv.value())?;
+                    let rec: StoredVersionRecord<&[u8]> = postcard::from_bytes(cv.value())?;
                     if kept_anchor {
                         delete_comp_keys.push(ck.value().to_vec());
                     } else {
@@ -1409,7 +1408,7 @@ impl RedbMvccEngine {
                         .lookup_key_at_rev(&key_tbl, key, meta.current_revision, false)?
                     && prev.lease == lease_id
                 {
-                    let tomb = StoredVersionRecord {
+                    let tomb: StoredVersionRecord = StoredVersionRecord {
                         create_revision: 0,
                         version: 0,
                         lease: 0,

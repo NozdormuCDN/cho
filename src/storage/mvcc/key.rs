@@ -36,6 +36,11 @@ pub fn encode_composite_key(key: &[u8], rev: u64) -> Vec<u8> {
 ///
 /// Returns [`StorageError::Integrity`] if `encoded` is malformed.
 pub fn decode_composite_key(encoded: &[u8]) -> Result<(Vec<u8>, u64), StorageError> {
+    let (key, revision) = split_composite_key(encoded)?;
+    Ok((decode_user_key(key)?, revision))
+}
+
+pub(super) fn split_composite_key(encoded: &[u8]) -> Result<(&[u8], u64), StorageError> {
     if encoded.len() < 10 {
         return Err(StorageError::Integrity(
             "composite key shorter than 10 bytes".to_owned(),
@@ -51,7 +56,10 @@ pub fn decode_composite_key(encoded: &[u8]) -> Result<(Vec<u8>, u64), StorageErr
     inv_bytes.copy_from_slice(&encoded[rev_off..]);
     let rev = !u64::from_be_bytes(inv_bytes);
 
-    let key_part = &encoded[..rev_off - 2];
+    Ok((&encoded[..rev_off - 2], rev))
+}
+
+pub(super) fn decode_user_key(key_part: &[u8]) -> Result<Vec<u8>, StorageError> {
     let (plain, escaped) = split_at_first_null(key_part);
     let mut key = Vec::with_capacity(key_part.len());
     key.extend_from_slice(plain);
@@ -64,7 +72,7 @@ pub fn decode_composite_key(encoded: &[u8]) -> Result<(Vec<u8>, u64), StorageErr
         }
         key.push(byte);
     }
-    Ok((key, rev))
+    Ok(key)
 }
 
 #[cfg(test)]
