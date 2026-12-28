@@ -47,15 +47,15 @@ impl IoFault {
         match self {
             Self::Write => return Err(std::io::Error::other("injected write failure")),
             Self::Short(length) => {
-                write_all_at(file, &bytes[..length.min(bytes.len())], offset)?;
+                file.write_all_at(&bytes[..length.min(bytes.len())], offset)?;
                 return Err(std::io::ErrorKind::WriteZero.into());
             }
             Self::Sync => {
-                write_all_at(file, bytes, offset)?;
+                file.write_all_at(bytes, offset)?;
                 return Err(std::io::Error::other("injected sync failure"));
             }
             Self::Pause(barrier) => {
-                write_all_at(file, bytes, offset)?;
+                file.write_all_at(bytes, offset)?;
                 barrier.wait();
                 barrier.wait();
             }
@@ -796,8 +796,10 @@ impl RegionWal {
             w.write_buf.resize(w.write_buf.len() + padding, 0);
         }
         let bytes_u32 = u32::try_from(w.write_buf.len()).unwrap_or(u32::MAX);
-        let write =
-            || write_all_at(&file, &w.write_buf, base_offset).and_then(|()| file.sync_data());
+        let write = || {
+            file.write_all_at(&w.write_buf, base_offset)
+                .and_then(|()| file.sync_data())
+        };
         #[cfg(test)]
         let fault = self.next_io.lock().take();
         #[cfg(test)]
@@ -873,34 +875,22 @@ pub(crate) fn list_segment_ids(dir: &Path) -> Result<Vec<u64>, StorageError> {
     Ok(ids)
 }
 
-fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
-    while !buf.is_empty() {
-        let written = file.write_at(buf, offset)?;
-        if written == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "FileExt::write_at wrote 0 bytes",
-            ));
-        }
-        buf = &buf[written..];
-        offset += u64::try_from(written).unwrap_or(0);
-    }
-    Ok(())
+fn position(header: &[u8]) -> u64 {
+    u64::from_le_bytes([
+        header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+        header[23],
+    ])
 }
 
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-    while !buf.is_empty() {
-        let n = file.read_at(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "FileExt::read_at hit unexpected EOF",
-            ));
-        }
-        buf = &mut buf[n..];
-        offset += u64::try_from(n).unwrap_or(0);
-    }
-    Ok(())
+fn payload_size(header: &[u8]) -> usize {
+    u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize
+}
+
+fn checksum_matches(header: &[u8], payload: &[u8]) -> bool {
+    let mut hasher = Crc32::new();
+    hasher.update(&header[8..WAL_HEADER_LEN]);
+    hasher.update(payload);
+    hasher.finalize().to_le_bytes() == header[4..8]
 }
 
 fn read_and_verify_entry(
@@ -915,33 +905,30 @@ fn read_and_verify_entry(
         ));
     }
     let mut raw = vec![0u8; total];
-    read_exact_at(&loc.file, &mut raw, loc.offset).map_err(|source| StorageError::Io {
-        path: segment_path(dir, loc.segment_id),
-        source,
-    })?;
+    loc.file
+        .read_exact_at(&mut raw, loc.offset)
+        .map_err(|source| StorageError::Io {
+            path: segment_path(dir, loc.segment_id),
+            source,
+        })?;
     if raw[..4] != WAL_MAGIC {
         return Err(StorageError::Integrity(
             "WAL frame magic mismatch".to_owned(),
         ));
     }
-    let expected_crc = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-    let mut hasher = Crc32::new();
-    hasher.update(&raw[8..]);
-    if hasher.finalize() != expected_crc {
+    if !checksum_matches(&raw, &raw[WAL_HEADER_LEN..]) {
         return Err(StorageError::Integrity(format!(
             "WAL CRC32 mismatch in segment {} at offset {}",
             loc.segment_id, loc.offset
         )));
     }
-    let payload_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+    let payload_len = payload_size(&raw);
     if WAL_HEADER_LEN + payload_len != total {
         return Err(StorageError::Integrity(
             "WAL payload length mismatch".to_owned(),
         ));
     }
-    let index = u64::from_le_bytes([
-        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
-    ]);
+    let index = position(&raw);
     WalLogEntry::decode(cipher, raw[8], index, &raw[WAL_HEADER_LEN..])
 }
 
@@ -994,6 +981,29 @@ pub(crate) fn verify_checkpoint(
     Ok(())
 }
 
+fn check_padding(file: &File, path: &Path, mut start: u64, end: u64) -> Result<(), StorageError> {
+    const EMPTY: &[u8] = &[0; 64 * 1024];
+    let mut block = vec![0; EMPTY.len()];
+    while start < end {
+        let n = usize::try_from(end - start)
+            .unwrap_or(usize::MAX)
+            .min(EMPTY.len());
+        file.read_exact_at(&mut block[..n], start)
+            .map_err(|source| StorageError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        if block[..n] != EMPTY[..n] {
+            return Err(StorageError::Integrity(format!(
+                "unexpected data in WAL padding at {}:{start}",
+                path.display()
+            )));
+        }
+        start += n as u64;
+    }
+    Ok(())
+}
+
 fn recover_segment(
     seg_id: u64,
     file: &Arc<File>,
@@ -1007,37 +1017,18 @@ fn recover_segment(
         source,
     };
     let file_len = file.metadata().map_err(io_error)?.len();
-    let torn_tail = |offset: u64, next: u64| {
-        let mut prefix = [0u8; 4];
-        if next.saturating_add(4) <= file_len {
-            read_exact_at(file, &mut prefix, next).map_err(io_error)?;
-        }
-        if !matches!(mode, Recovery::RepairTail) || prefix == WAL_MAGIC {
-            return Err(StorageError::Integrity(format!(
-                "invalid WAL frame at {}:{offset}",
-                path.display()
-            )));
-        }
-        file.set_len(offset)
-            .and_then(|()| file.set_len(file_len))
-            .and_then(|()| file.sync_data())
-            .map_err(io_error)
-    };
     let mut offset = 0u64;
     let mut hdr = [0u8; WAL_HEADER_LEN];
 
     while offset.saturating_add(WAL_HEADER_LEN as u64) <= file_len {
-        read_exact_at(file, &mut hdr, offset).map_err(io_error)?;
+        file.read_exact_at(&mut hdr, offset).map_err(io_error)?;
         if hdr == [0; WAL_HEADER_LEN] {
             break;
         }
-        let expected_crc = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         let kind = hdr[8];
-        let payload_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
-        let index_or_term = u64::from_le_bytes([
-            hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
-        ]);
-        let total_len = (WAL_HEADER_LEN as u64).saturating_add(u64::from(payload_len));
+        let payload_len = payload_size(&hdr);
+        let index_or_term = position(&hdr);
+        let total_len = WAL_HEADER_LEN as u64 + payload_len as u64;
         let next = offset.saturating_add(total_len);
         if hdr[..4] != WAL_MAGIC {
             let written = hdr.iter().position(|byte| *byte == 0).unwrap_or(hdr.len());
@@ -1048,18 +1039,35 @@ fn recover_segment(
                 return Err(StorageError::Integrity("unsupported WAL epoch".to_owned()));
             }
         }
-        if hdr[..4] != WAL_MAGIC || next > file_len {
-            torn_tail(offset, next)?;
-            break;
-        }
-        let mut payload = vec![0u8; payload_len as usize];
-        read_exact_at(file, &mut payload, offset + WAL_HEADER_LEN as u64).map_err(io_error)?;
-        let mut hasher = Crc32::new();
-        hasher.update(&hdr[8..]);
-        hasher.update(&payload);
-        if hasher.finalize() != expected_crc {
-            torn_tail(offset, next)?;
-            break;
+        let available =
+            usize::try_from(file_len - offset - WAL_HEADER_LEN as u64).unwrap_or(usize::MAX);
+        let mut payload = vec![0; available.min(payload_len)];
+        file.read_exact_at(&mut payload, offset + WAL_HEADER_LEN as u64)
+            .map_err(io_error)?;
+        if hdr[..4] != WAL_MAGIC || next > file_len || !checksum_matches(&hdr, &payload) {
+            if !matches!(mode, Recovery::RepairTail)
+                || payload
+                    .windows(WAL_HEADER_LEN)
+                    .enumerate()
+                    .any(|(i, header)| {
+                        header[..4] == WAL_MAGIC
+                            && payload[i + WAL_HEADER_LEN..]
+                                .get(..payload_size(header))
+                                .is_some_and(|body| checksum_matches(header, body))
+                    })
+            {
+                return Err(StorageError::Integrity(format!(
+                    "invalid WAL frame at {}:{offset}",
+                    path.display()
+                )));
+            }
+            check_padding(file, path, next, file_len)?;
+            wal.recover()?;
+            file.set_len(offset)
+                .and_then(|()| file.set_len(file_len))
+                .and_then(|()| file.sync_data())
+                .map_err(io_error)?;
+            return Ok(offset);
         }
 
         match kind {
@@ -1102,7 +1110,7 @@ fn recover_segment(
 
         offset += total_len;
     }
-
+    check_padding(file, path, offset, file_len)?;
     Ok(offset)
 }
 
@@ -1138,7 +1146,7 @@ mod tests {
         let path = segment_path(dir.path(), 1);
         let file = File::options().write(true).open(&path).unwrap();
         for end in [window, size] {
-            write_all_at(&file, &[1], end as u64 - 1).unwrap();
+            file.write_all_at(&[1], end as u64 - 1).unwrap();
         }
         wal.append_and_sync(&[entry(1)], Some(state(1))).unwrap();
         let first = fs::read(&path).unwrap();
@@ -1283,6 +1291,49 @@ mod tests {
         assert_eq!(tip, (0, 0));
         assert_eq!(progress, WalHardState::default());
         assert_eq!(wal.hard_state(), state(1));
+    }
+
+    #[test]
+    fn missing_or_misframed_records_cannot_hide_a_durable_suffix() {
+        for damage in [None, Some(8_u32), Some(6_000), Some(u32::MAX)] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || RegionWal::open(dir.path(), 8192, Arc::default());
+            let wal = open().unwrap();
+            wal.append_and_sync(&[entry(1), entry(2)], Some(state(2)))
+                .unwrap();
+            drop(wal);
+            let path = segment_path(dir.path(), 1);
+            let mut bytes = fs::read(&path).unwrap();
+            if let Some(len) = damage {
+                bytes[12..16].copy_from_slice(&len.to_le_bytes());
+            } else {
+                bytes[..WAL_HEADER_LEN].fill(0);
+            }
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::Integrity(_))),
+                "{damage:?}"
+            );
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn incomplete_oversized_tail_with_embedded_magic_is_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || RegionWal::open(dir.path(), 4096, Arc::default()).unwrap();
+        let wal = open();
+        wal.append_and_sync(&[entry(1)], Some(state(1))).unwrap();
+        let mut large = entry(2);
+        large.payload = WAL_MAGIC.repeat(3000);
+        *wal.next_io.lock() = Some(IoFault::Short(2048));
+        assert!(wal.append_and_sync(&[large], None).is_err());
+        drop(wal);
+        let wal = open();
+        assert_eq!(wal.last_index_and_term(), (1, 3));
+        wal.append_and_sync(&[entry(2)], Some(state(2))).unwrap();
+        drop(wal);
+        assert_eq!(open().hard_state(), state(2));
     }
 
     #[test]
