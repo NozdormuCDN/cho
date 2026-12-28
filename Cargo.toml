@@ -1,6 +1,6 @@
 [package]
 name = "cho"
-description = "Standalone pure-Rust etcd v3-compatible distributed consensus store powered by windlord QUIC WAN replication, three-tier storage (RegionWal + S3-FIFO + redb MVCC), and AES-256-GCM."
+description = "Standalone pure-Rust etcd v3-compatible distributed consensus store with OpenRaft, Windlord QUIC replication, MVCC and AES-256-GCM."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

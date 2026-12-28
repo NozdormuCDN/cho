@@ -18,7 +18,7 @@ fn peers() -> (Link, Endpoint) {
     let link = Link {
         net: Network {
             cluster: 42,
-            client: Arc::new(PeerClient::new(&tls, true).unwrap()),
+            client: Arc::new(PeerClient::new(&tls).unwrap()),
             inflight: 2,
             progress_timeout: Duration::from_millis(400),
         },

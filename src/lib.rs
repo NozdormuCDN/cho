@@ -8,7 +8,7 @@
 //! - `client`: async Unix Domain Socket and mTLS HTTP/2 `postcard` fast-path client.
 //! - `storage`: three-tier storage engine (`RegionWal`, `ShardedS3Fifo`, `RedbMvccEngine`) and
 //!   `windlord::prob` NVMe congestion controller.
-//! - `raft`: Raft consensus engine, linearizable `ReadIndex`, zero-gap `WatchHub`, and native
+//! - `raft`: `OpenRaft` consensus, linearizable `ReadIndex`, zero-gap `WatchHub`, and native
 //!   `:2380` QUIC peer transport backed by `windlord::quinn`.
 //! - `server`: node lifecycle handle, `:2379` `etcd v3` mTLS gRPC server, and UDS fast-path server.
 //! - `cli`: `cho` daemon & `cho ctl` command-line binary.
@@ -21,7 +21,7 @@ pub mod proto;
 pub mod storage;
 
 #[cfg(feature = "raft")]
-#[doc = "Single-group consensus and replicated state."]
+#[doc = "Single-group `OpenRaft` consensus and replicated state."]
 pub mod raft;
 
 #[cfg(feature = "client")]

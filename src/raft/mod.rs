@@ -15,10 +15,9 @@ pub mod watch;
 
 pub use node::RaftNode;
 pub use tls::{
-    PEER_QUIC_ALPN, PEER_TCP_NOTSENT_LOWAT_BYTES, PEER_UDP_SOCKET_BUFFER_BYTES,
-    bind_tuned_peer_udp_socket, build_mtls_client_config, build_mtls_server_config,
-    build_quic_mtls_client_config, build_quic_mtls_server_config, configure_peer_tcp_socket,
-    parse_cert_chain, parse_private_key,
+    PEER_QUIC_ALPN, PEER_UDP_SOCKET_BUFFER_BYTES, bind_tuned_peer_udp_socket,
+    build_mtls_client_config, build_mtls_server_config, build_quic_mtls_client_config,
+    build_quic_mtls_server_config, parse_cert_chain, parse_private_key,
 };
 pub use transport::{PeerClient, spawn_peer_server};
 pub use types::{AppliedOutcome, RaftCommand, RaftConfig, RaftError, RaftRole, RaftTlsMaterial};
@@ -165,7 +164,7 @@ mod tests {
         let node = RaftNode::start(cfg, wal, mvcc, cong, &tls, peer_udp)
             .await
             .unwrap();
-        assert_eq!(node.role(), RaftRole::Leader);
+        assert_eq!(node.role(), openraft::ServerState::Leader);
 
         for i in 1..=3u64 {
             let resp = node
@@ -230,6 +229,7 @@ mod tests {
             Err(crate::proto::ChoWireError::LeaseNotFound { .. })
         ));
         node.shutdown().await.unwrap();
+        assert_eq!(node.role(), openraft::ServerState::Shutdown);
         let stopped = node.wal().hard_state();
         assert_eq!(node.mvcc().applied_position().0, stopped.commit_index());
         let rejected = node.propose_command(RaftCommand::Noop).await;

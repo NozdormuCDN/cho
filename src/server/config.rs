@@ -100,7 +100,7 @@ pub struct ChoNodeConfig {
     pub data_dir: PathBuf,
     /// Bind address for `:2379` `etcd v3` mTLS gRPC and `/cho.v1.Fast/*` mTLS H2 fast-path.
     pub grpc_listen_addr: SocketAddr,
-    /// Bind address for `:2380` Raft peer mTLS HTTP/2 replication.
+    /// Bind address for `:2380` `OpenRaft` peer mTLS QUIC replication.
     pub peer_listen_addr: SocketAddr,
     /// Optional Unix Domain Socket path (e.g. `/run/cho/cho.sock`) for local `postcard` fast-path.
     pub unix_socket_path: Option<PathBuf>,
@@ -134,9 +134,6 @@ pub struct ChoNodeConfig {
     pub heartbeat_interval: Duration,
     /// Applied log entry count between automatic WAL segment compaction checkpoints.
     pub snapshot_threshold_entries: u64,
-    /// Attempt `set_tcp_congestion("sscp_prob")` on legacy TCP sockets (`:2380` peer transport
-    /// uses userspace `windlord::quinn` `SSCP-PROB` over QUIC).
-    pub enable_sscp_prob_tcp_cc: bool,
     /// Maximum number of `AppendEntries` batches concurrently pipelined per peer QUIC stream.
     pub max_pipeline_inflight: usize,
     /// High-BDP QUIC maximum congestion / flow-control window in bytes (`32 MiB` default).
@@ -172,7 +169,6 @@ impl ChoNodeConfig {
             election_timeout_max: Duration::from_millis(450),
             heartbeat_interval: Duration::from_millis(60),
             snapshot_threshold_entries: 4_096,
-            enable_sscp_prob_tcp_cc: true,
             max_pipeline_inflight: 16,
             peer_max_window_bytes: windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
         }

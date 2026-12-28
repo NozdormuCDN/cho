@@ -1,5 +1,5 @@
 //! `cho` library entry point exposing [`ChoNodeConfig`], [`ChoTlsConfig`], [`ChoNodeHandle`],
-//! and [`start_node`] to run `:2379` `etcd v3` mTLS gRPC, `:2380` Raft peer mTLS H2, and
+//! and [`start_node`] to run `:2379` `etcd v3` mTLS gRPC, `:2380` `OpenRaft` peer mTLS QUIC, and
 //! `/run/cho/cho.sock` Unix Domain Socket `postcard` fast-path servers simultaneously.
 
 mod checkpoint;
@@ -20,7 +20,7 @@ pub use checkpoint::{Checkpoint, probe_local};
 pub use config::{ChoDaemonToml, ChoError, ChoNodeConfig, ChoTlsConfig};
 
 /// Running `cho` consensus node handle owning the `:2379` mTLS gRPC/fast-path listener, `:2380`
-/// Raft peer mTLS H2 listener, optional Unix Domain Socket server, and storage engine.
+/// `OpenRaft` peer mTLS QUIC listener, optional Unix Domain Socket server, and storage engine.
 #[derive(Debug)]
 pub struct ChoNodeHandle {
     local_grpc_addr: SocketAddr,
@@ -101,9 +101,7 @@ impl ChoNodeHandle {
             election_timeout_max: config.election_timeout_max,
             heartbeat_interval: config.heartbeat_interval,
             snapshot_threshold_entries: config.snapshot_threshold_entries,
-            snapshot_chunk_bytes: 64 * 1024,
             watch_broadcast_capacity: config.watch_broadcast_capacity,
-            enable_sscp_prob_tcp_cc: config.enable_sscp_prob_tcp_cc,
             max_pipeline_inflight: config.max_pipeline_inflight,
             peer_max_window_bytes: config.peer_max_window_bytes,
         };

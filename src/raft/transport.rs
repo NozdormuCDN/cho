@@ -78,7 +78,7 @@ impl PeerClient {
     /// # Errors
     ///
     /// Returns [`RaftError::Tls`] if the TLS 1.3 QUIC client config cannot be built.
-    pub fn new(tls: &RaftTlsMaterial, _enable_sscp_prob: bool) -> Result<Self, RaftError> {
+    pub fn new(tls: &RaftTlsMaterial) -> Result<Self, RaftError> {
         Self::with_options(
             tls,
             DEFAULT_H3_MAX_WINDOW_BYTES,

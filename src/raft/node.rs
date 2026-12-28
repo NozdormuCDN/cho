@@ -14,7 +14,7 @@ use super::network::Network;
 use super::state::Machine;
 use openraft::network::RaftNetworkFactory;
 use openraft::type_config::async_runtime::WatchReceiver;
-use openraft::{Config, Raft, ReadPolicy, ServerState, SnapshotPolicy};
+use openraft::{Config, Raft, ReadPolicy, SnapshotPolicy};
 use parking_lot::Mutex;
 use proposal::Proposal;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -96,7 +96,6 @@ impl RaftNode {
             install_snapshot_timeout: 30_000,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(cfg.snapshot_threshold_entries),
             max_in_snapshot_log_to_keep: cfg.snapshot_threshold_entries / 2,
-            snapshot_max_chunk_size: cfg.snapshot_chunk_bytes as u64,
             max_payload_entries: 256,
             max_append_entries: Some(512),
             ..Config::default()
@@ -308,12 +307,7 @@ impl RaftNode {
     /// Returns the current [`RaftRole`] of this node.
     #[must_use]
     pub fn role(&self) -> RaftRole {
-        match self.consensus.metrics().borrow_watched().state {
-            ServerState::Leader => RaftRole::Leader,
-            ServerState::Candidate => RaftRole::Candidate,
-            ServerState::Learner => RaftRole::Learner,
-            ServerState::Follower | ServerState::Shutdown => RaftRole::Follower,
-        }
+        self.consensus.metrics().borrow_watched().state
     }
 
     /// Returns `true` if this node is currently the Raft Leader.

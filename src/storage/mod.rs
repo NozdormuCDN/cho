@@ -21,7 +21,7 @@ pub mod wal;
 pub use cache::{RangeFlightKey, RangeSingleflight, S3FifoStats, ShardedS3Fifo};
 pub use congestion::{
     CHO_NVME_PROB_PARAMS, CHO_TICK_SCALE, ChoCongestionController, CongestionTelemetry, Q_HIGH_U16,
-    Q_LOW_U16, WRITE_BACKPRESSURE_CONG_Q, WriteAdmissionPermit, compute_group_commit_delay,
+    Q_LOW_U16, WRITE_BACKPRESSURE_CONG_Q, WriteAdmissionPermit,
 };
 pub use error::StorageError;
 pub use mvcc::{
@@ -617,28 +617,14 @@ mod tests {
         let ctrl = Arc::new(ChoCongestionController::new(2, 64));
         assert_eq!(ctrl.params().tick_scale, 10);
 
-        // 1. Low congestion (!is_dec && cong_q <= Q_LOW_U16): 0 µs group-commit delay, compaction active.
         ctrl.set_state_for_testing(Q_LOW_U16, false);
-        assert_eq!(ctrl.group_commit_delay(), Duration::ZERO);
         assert!(ctrl.compaction_step_delay(16 * 1024).is_some());
         assert_eq!(ctrl.telemetry().effective_write_limit, 64);
 
-        // 2. Mid congestion (Q_LOW..Q_HIGH, !is_dec): linear 100 µs..1 ms.
-        let mid_q = u16::midpoint(Q_LOW_U16, Q_HIGH_U16);
-        ctrl.set_state_for_testing(mid_q, false);
-        let mid_delay = ctrl.group_commit_delay();
-        assert!(mid_delay >= Duration::from_micros(500) && mid_delay <= Duration::from_micros(600));
-        ctrl.set_state_for_testing(Q_HIGH_U16, false);
-        assert_eq!(ctrl.group_commit_delay(), Duration::from_millis(1));
-
-        // 3. DEC phase: 2..5 ms group-commit delay and background compaction PAUSED!
         ctrl.set_state_for_testing(Q_HIGH_U16, true);
-        let dec_delay = ctrl.group_commit_delay();
-        assert!(dec_delay >= Duration::from_millis(2) && dec_delay <= Duration::from_millis(5));
         assert!(ctrl.compaction_step_delay(16 * 1024).is_none());
         assert!(ctrl.telemetry().compaction_paused);
 
-        // 4. Heavy congestion (cong_q >= 52428): client write backpressure tightens admission!
         ctrl.set_state_for_testing(65_000, true);
         let tightened = ctrl.telemetry().effective_write_limit;
         assert!((2..64).contains(&tightened));

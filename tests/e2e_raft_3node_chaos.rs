@@ -108,7 +108,6 @@ fn build_ha_node_config(
         election_timeout_max: Duration::from_millis(290),
         heartbeat_interval: Duration::from_millis(40),
         snapshot_threshold_entries: 24, // Low threshold so WAL snapshot compaction & InstallSnapshot also get exercised!
-        enable_sscp_prob_tcp_cc: true,
         max_pipeline_inflight: 16,
         peer_max_window_bytes: windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
     }

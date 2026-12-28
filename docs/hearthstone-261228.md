@@ -8,13 +8,13 @@ Capture the output of `cho storage manifest` at packaging time for each verified
 
 Keep the [host reader gate][host] in force. A missing contract, an unknown format or a failed read requires manual qualification. For a migration, rehearse both readers and preservation of writes through fallback before scheduling activation.
 
-## OpenRaft trial boundary
+## OpenRaft deployment
 
-Use a separate data directory and peer roster for this experimental writer. The [single-group log][failure] persists the complete vote, committed log identity and purge boundary. The [peer protocol][peer] and [reader epoch][format] require a homogeneous cluster. Start the lowest initial voter to initialize a fresh group. Join subsequent members as learners before promotion.
+Run a homogeneous OpenRaft group on fresh or verified compatible volumes. Use the same [peer protocol][peer] and [reader epoch][format] on every member. Initialize a fresh group with the lowest initial voter. Add members as learners and promote them after catch-up. [Membership API][membership]
 
-Set `max_pipeline_inflight` to 1 for the sequential replication control. Higher values use the [bounded replication stream][pipeline]. Heartbeats use independent requests on the shared QUIC connection.
+The [ordered log][failure] persists votes, committed log identities and purge boundaries. Size the [replication window][pipeline] with `max_pipeline_inflight`. Heartbeat requests use independent streams on the same QUIC connection.
 
-Stop the trial on any failed manifest or checkpoint check. Keep the last qualified cluster as the sole writer until a conversion and its inverse preserve the applied log identity, membership, namespace keys, leases and [retained Watch history][snapshots]. A pre-trial volume cannot recover writes already acknowledged on an incompatible trial volume.
+Stop on a failed manifest or checkpoint check. Preserve incompatible volumes offline. Any offline conversion must preserve the applied log identity, membership, encrypted values, lease grants and [retained Watch history][snapshots] in both directions before cutover.
 
 Require a current quorum for [KeepAlive][leases]. Retry an unavailable renewal through the current leader and check the lease and attached keys after a takeover.
 
@@ -43,5 +43,6 @@ Treat a [persistence or apply failure][failure] as a failed handoff. Preserve th
 [notify]: ../src/bin/cho/notify.rs
 [failure]: ../src/raft/log.rs
 [peer]: ../src/raft/tls.rs
+[membership]: ../src/raft/node/membership.rs
 [pipeline]: ../src/raft/network/pipeline.rs
 [wal]: ../src/storage/wal.rs

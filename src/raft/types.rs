@@ -10,18 +10,7 @@ use crate::proto::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// Operational role of a `cho` Raft node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RaftRole {
-    /// Passive voting replica following an active Leader.
-    Follower,
-    /// Active election candidate soliciting votes in `current_term`.
-    Candidate,
-    /// Elected cluster Leader coordinating writes, `ReadIndex`, and `ExpireLease`.
-    Leader,
-    /// Non-voting replica catching up logs / snapshots prior to `MemberPromote`.
-    Learner,
-}
+pub use openraft::ServerState as RaftRole;
 
 /// Replicated state-machine command stored inside a [`crate::storage::WalLogEntry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,13 +116,8 @@ pub struct RaftConfig {
     pub heartbeat_interval: Duration,
     /// Applied log entries threshold before compacting old WAL segments via snapshot floor.
     pub snapshot_threshold_entries: u64,
-    /// Maximum byte size of each `InstallSnapshotChunk` frame.
-    pub snapshot_chunk_bytes: usize,
     /// In-memory `WatchHub` broadcast ring capacity before falling back to `REV_INDEX` disk catch-up.
     pub watch_broadcast_capacity: usize,
-    /// Attempt `socket2::SockRef::set_tcp_congestion(b"sscp_prob")` on legacy TCP sockets
-    /// (`:2380` peer transport now uses userspace `windlord::quinn` `SSCP-PROB` over QUIC).
-    pub enable_sscp_prob_tcp_cc: bool,
     /// Maximum number of `AppendEntries` batches concurrently pipelined per peer QUIC stream.
     pub max_pipeline_inflight: usize,
     /// High-BDP QUIC maximum congestion / flow-control window in bytes (`32 MiB` default).
@@ -154,9 +138,7 @@ impl Default for RaftConfig {
             election_timeout_max: Duration::from_millis(450),
             heartbeat_interval: Duration::from_millis(60),
             snapshot_threshold_entries: 4_096,
-            snapshot_chunk_bytes: 64 * 1024,
             watch_broadcast_capacity: 1_024,
-            enable_sscp_prob_tcp_cc: true,
             max_pipeline_inflight: 16,
             peer_max_window_bytes: windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
         }
@@ -189,7 +171,7 @@ pub enum RaftError {
     /// TLS configuration or certificate error.
     #[error("TLS configuration error: {0}")]
     Tls(String),
-    /// Network or HTTP/2 peer transport error.
+    /// QUIC peer transport error.
     #[error("peer transport error: {0}")]
     Transport(String),
     /// I/O error.
