@@ -63,6 +63,8 @@ cho ctl get /app/ --prefix
 cho ctl status
 ```
 
+[Hearthstone release compatibility, shutdown and restore checks](docs/hearthstone-261228.md)
+
 ## 许可协议（License）
 
 本项目采用 **[MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。
