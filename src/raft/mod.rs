@@ -41,7 +41,7 @@ mod tests {
     };
     use crate::storage::{ChoCongestionController, MvccConfig, RedbMvccEngine, RegionWal};
 
-    fn test_tls_material() -> RaftTlsMaterial {
+    pub(super) fn test_tls_material() -> RaftTlsMaterial {
         let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ca_params = CertificateParams::new(vec!["cho-raft-ca".to_owned()]).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

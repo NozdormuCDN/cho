@@ -3,6 +3,9 @@
 //! catch-up + `MemberPromote`), linearizable `ReadIndex`, deterministic Leader-proposed
 //! `ExpireLease`, and `BudgetPacer`-paced background compaction.
 
+mod lease;
+#[cfg(test)]
+mod lease_tests;
 mod proposal;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -49,7 +52,8 @@ struct IncomingSnapshot {
 struct LeaseTimerEntry {
     expires_at: Instant,
     granted_ttl: i64,
-    expire_proposed: bool,
+    grant_index: u64,
+    closing: bool,
 }
 
 #[derive(Debug)]
@@ -287,21 +291,7 @@ impl RaftNode {
         };
         core.reset_election_deadline(cfg.election_timeout_min, cfg.election_timeout_max);
 
-        for lease in mvcc.list_leases()? {
-            let ttl_u64 = u64::try_from(lease.granted_ttl.max(1)).unwrap_or(1);
-            core.leases.insert(
-                lease.id,
-                LeaseTimerEntry {
-                    expires_at: Instant::now() + Duration::from_secs(ttl_u64),
-                    granted_ttl: lease.granted_ttl.max(1),
-                    expire_proposed: false,
-                },
-            );
-            let id_u64 = u64::try_from(lease.id).unwrap_or(0);
-            if id_u64 >= core.next_lease_seq {
-                core.next_lease_seq = id_u64 + 1;
-            }
-        }
+        core.restore_leases(mvcc.list_leases()?, persisted_applied);
 
         let (applied_tx, applied_rx) = watch::channel(persisted_applied);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -677,7 +667,7 @@ impl RaftNode {
                         )
                         .await;
                 }
-                self.handle_lease_keep_alive(lk)
+                self.handle_lease_keep_alive(lk).await
             }
             ChoFastRequest::LeaseTimeToLive(lt) => {
                 if !self.is_leader() {
@@ -768,20 +758,7 @@ impl RaftNode {
     }
 
     fn not_leader_error(&self) -> ChoWireError {
-        let c = self.core.lock();
-        let urls = if !c.leader_client_urls.is_empty() {
-            c.leader_client_urls.clone()
-        } else if let Some(lid) = c.leader_id
-            && let Some(m) = c.voters.get(&lid)
-        {
-            m.client_urls.clone()
-        } else {
-            Vec::new()
-        };
-        ChoWireError::NotLeader {
-            leader_id: c.leader_id,
-            leader_client_urls: urls,
-        }
+        Self::not_leader_error_locked(&self.core.lock())
     }
 
     /// Performs a linearizable (`serializable == false`) or local (`serializable == true`) MVCC
@@ -813,71 +790,85 @@ impl RaftNode {
     /// Returns [`ChoWireError::NotLeader`] or [`ChoWireError::Unavailable`] if leadership cannot
     /// be confirmed.
     pub async fn confirm_read_index(self: &Arc<Self>) -> Result<u64, ChoWireError> {
-        // Ensure at least one entry in our current term is committed (Raft §5.4.2 ReadIndex rule).
-        let (term, read_idx, peers, quorum) = {
+        let (term, read_idx) = {
             let c = self.core.lock();
             if c.role != RaftRole::Leader {
-                return Err(self.not_leader_error());
+                return Err(Self::not_leader_error_locked(&c));
             }
-            let peers: Vec<(u64, Vec<String>)> = c
+            (c.current_term, c.commit_index)
+        };
+        if read_idx == 0 || self.wal.term_of(read_idx) != Some(term) {
+            self.propose_command(RaftCommand::Noop).await?;
+        }
+        let (confirmed_idx, peers, quorum) = {
+            let c = self.core.lock();
+            if c.role != RaftRole::Leader
+                || c.current_term != term
+                || !c.voters.contains_key(&self.cfg.node_id)
+            {
+                return Err(Self::not_leader_error_locked(&c));
+            }
+            if c.quorum_size() == 1 {
+                return Ok(c.commit_index);
+            }
+            let peers: Vec<_> = c
                 .voters
                 .iter()
                 .filter(|(id, _)| **id != self.cfg.node_id)
                 .map(|(id, m)| (*id, m.peer_urls.clone()))
                 .collect();
-            (c.current_term, c.commit_index, peers, c.quorum_size())
+            (c.commit_index, peers, c.quorum_size())
         };
-
-        // If `commit_index` belongs to an earlier term (freshly elected leader before Noop commits),
-        // propose/wait for a Noop barrier first.
-        if read_idx == 0 || self.wal.term_of(read_idx).unwrap_or(term) < term {
-            let _ = self.propose_command(RaftCommand::Noop).await?;
-        }
-
-        let (confirmed_term, confirmed_idx) = {
-            let c = self.core.lock();
-            if c.role != RaftRole::Leader || c.current_term != term {
-                return Err(self.not_leader_error());
-            }
-            (c.current_term, c.commit_index)
-        };
-
-        if peers.is_empty() || quorum <= 1 {
-            return Ok(confirmed_idx);
-        }
-
         let seq = self.read_seq.fetch_add(1, Ordering::Relaxed);
         let ping = PeerRpcRequest::ReadQuorumPing {
-            term: confirmed_term,
+            term,
             leader_id: self.cfg.node_id,
             read_seq: seq,
             commit_index: confirmed_idx,
         };
 
         let mut tasks = tokio::task::JoinSet::new();
-        for (_pid, urls) in peers {
+        for (pid, urls) in &peers {
+            let pid = *pid;
+            let urls = urls.clone();
             let client = Arc::clone(&self.peer_client);
             let req_c = ping.clone();
             let timeout = self.peer_rpc_timeout(&urls, Duration::from_millis(500));
-            tasks.spawn(async move { client.send_rpc(&urls, &req_c, timeout).await });
+            tasks.spawn(async move { (pid, client.send_rpc(&urls, &req_c, timeout).await) });
         }
 
         let mut acks = 1usize; // self vote
         while let Some(joined) = tasks.join_next().await {
-            if let Ok(Ok(PeerRpcResponse::ReadQuorumAck {
-                term: peer_term,
-                read_seq: ack_seq,
-                ok,
-                ..
-            })) = joined
+            if let Ok((
+                pid,
+                Ok(PeerRpcResponse::ReadQuorumAck {
+                    term: peer_term,
+                    read_seq: ack_seq,
+                    ok,
+                    from_id,
+                }),
+            )) = joined
             {
-                if peer_term > confirmed_term {
+                if peer_term > term {
                     self.step_down_if_higher_term(peer_term);
                     return Err(self.not_leader_error());
                 }
-                if ok && ack_seq == seq {
+                if ok && ack_seq == seq && peer_term == term && pid == from_id {
                     acks += 1;
                     if acks >= quorum {
+                        let c = self.core.lock();
+                        if c.role != RaftRole::Leader
+                            || c.current_term != term
+                            || !c.voters.contains_key(&self.cfg.node_id)
+                            || c.voters.len() != peers.len() + 1
+                            || peers.iter().any(|(id, urls)| {
+                                c.voters.get(id).is_none_or(|peer| peer.peer_urls != *urls)
+                            })
+                        {
+                            return Err(ChoWireError::Unavailable(
+                                "leadership changed during quorum confirmation".to_owned(),
+                            ));
+                        }
                         return Ok(confirmed_idx);
                     }
                 }
@@ -910,111 +901,6 @@ impl RaftNode {
             .map_err(|_| {
                 ChoWireError::Unavailable("timeout waiting for state machine apply".to_owned())
             })?
-    }
-
-    async fn handle_lease_grant(
-        &self,
-        req: LeaseGrantRequest,
-    ) -> Result<ChoFastResponse, ChoWireError> {
-        let ttl = req.ttl.max(1);
-        let id = if req.id != 0 {
-            req.id
-        } else {
-            let mut c = self.core.lock();
-            let allocated = i64::try_from(c.next_lease_seq & 0x7FFF_FFFF_FFFF_FFFF).unwrap_or(1);
-            c.next_lease_seq = c.next_lease_seq.saturating_add(1);
-            allocated
-        };
-        match self
-            .propose_command(RaftCommand::LeaseGrant { id, ttl })
-            .await?
-        {
-            AppliedOutcome::LeaseGrant(resp) => Ok(ChoFastResponse::LeaseGrant(resp)),
-            _ => Err(ChoWireError::Internal(
-                "unexpected LeaseGrant outcome".to_owned(),
-            )),
-        }
-    }
-
-    fn handle_lease_keep_alive(
-        &self,
-        req: LeaseKeepAliveRequest,
-    ) -> Result<ChoFastResponse, ChoWireError> {
-        let stored = self.mvcc.get_lease(req.id).map_err(|e| e.to_wire_error())?;
-        let ttl = if let Some(lease) = stored {
-            let mut c = self.core.lock();
-            let ttl_secs = lease.granted_ttl.max(1);
-            c.leases.insert(
-                req.id,
-                LeaseTimerEntry {
-                    expires_at: Instant::now()
-                        + Duration::from_secs(u64::try_from(ttl_secs).unwrap_or(1)),
-                    granted_ttl: ttl_secs,
-                    expire_proposed: false,
-                },
-            );
-            ttl_secs
-        } else {
-            0
-        };
-        Ok(ChoFastResponse::LeaseKeepAlive(LeaseKeepAliveResponse {
-            header: self.mvcc.make_header(
-                self.cfg.node_id,
-                self.current_term(),
-                self.mvcc.current_revision(),
-            ),
-            id: req.id,
-            ttl,
-        }))
-    }
-
-    async fn handle_lease_ttl(
-        self: &Arc<Self>,
-        req: LeaseTimeToLiveRequest,
-    ) -> Result<ChoFastResponse, ChoWireError> {
-        let idx = self.confirm_read_index().await?;
-        self.wait_applied(idx).await?;
-
-        let stored = self.mvcc.get_lease(req.id).map_err(|e| e.to_wire_error())?;
-        let header = self.mvcc.make_header(
-            self.cfg.node_id,
-            self.current_term(),
-            self.mvcc.current_revision(),
-        );
-
-        let Some(lease) = stored else {
-            return Ok(ChoFastResponse::LeaseTimeToLive(LeaseTimeToLiveResponse {
-                header,
-                id: req.id,
-                ttl: -1,
-                granted_ttl: 0,
-                keys: Vec::new(),
-            }));
-        };
-
-        let rem_ttl = {
-            let c = self.core.lock();
-            c.leases.get(&req.id).map_or(lease.granted_ttl, |t| {
-                let now = Instant::now();
-                if t.expires_at <= now {
-                    0
-                } else {
-                    i64::try_from(t.expires_at.duration_since(now).as_secs().max(1)).unwrap_or(1)
-                }
-            })
-        };
-        let keys = if req.keys {
-            lease.attached_keys.into_iter().collect()
-        } else {
-            Vec::new()
-        };
-        Ok(ChoFastResponse::LeaseTimeToLive(LeaseTimeToLiveResponse {
-            header,
-            id: req.id,
-            ttl: rem_ttl,
-            granted_ttl: lease.granted_ttl,
-            keys,
-        }))
     }
 
     async fn handle_member_list(
@@ -1513,7 +1399,7 @@ impl RaftNode {
         term: u64,
         leader_id: u64,
         read_seq: u64,
-        leader_commit: u64,
+        _leader_commit: u64,
     ) -> PeerRpcResponse {
         let mut c = self.core.lock();
         if term < c.current_term {
@@ -1535,20 +1421,7 @@ impl RaftNode {
         c.leader_id = Some(leader_id);
         c.last_leader_contact = Some(Instant::now());
         c.reset_election_deadline(self.cfg.election_timeout_min, self.cfg.election_timeout_max);
-        let (my_last_idx, _) = self.wal.last_index_and_term();
-        let mut wake_apply = false;
-        if leader_commit > c.commit_index {
-            let next_c = leader_commit.min(my_last_idx);
-            if next_c > c.commit_index {
-                c.commit_index = next_c;
-                wake_apply = c.commit_index > c.applied_index;
-            }
-        }
         let resp_term = c.current_term;
-        drop(c);
-        if wake_apply {
-            self.apply_notify.notify_one();
-        }
         PeerRpcResponse::ReadQuorumAck {
             term: resp_term,
             from_id: self.cfg.node_id,
@@ -1664,6 +1537,7 @@ impl RaftNode {
 
         {
             let mut c2 = self.core.lock();
+            c2.restore_leases(snap_data.leases, completed.last_included_index);
             c2.commit_index = c2.commit_index.max(completed.last_included_index);
             c2.applied_index = c2.applied_index.max(completed.last_included_index);
             if !snap_data.members.is_empty() {
@@ -1849,41 +1723,18 @@ impl RaftNode {
                     .mvcc
                     .apply_lease_grant(log_index, log_term, mid, id, ttl)
                     .map_err(|e| e.to_wire_error())?;
-                let ttl_u64 = u64::try_from(ttl.max(1)).unwrap_or(1);
-                let mut c = self.core.lock();
-                c.leases.insert(
-                    id,
-                    LeaseTimerEntry {
-                        expires_at: Instant::now() + Duration::from_secs(ttl_u64),
-                        granted_ttl: ttl.max(1),
-                        expire_proposed: false,
-                    },
-                );
-                let id_u64 = u64::try_from(id).unwrap_or(0);
-                if id_u64 >= c.next_lease_seq {
-                    c.next_lease_seq = id_u64 + 1;
-                }
+                self.core.lock().register_lease(id, ttl, log_index);
                 Ok(AppliedOutcome::LeaseGrant(resp))
             }
-            RaftCommand::LeaseRevoke { id } => {
-                let (resp, watch_batch) = self
+            RaftCommand::LeaseRevoke { id } | RaftCommand::ExpireLease { id } => {
+                let expired = matches!(cmd, RaftCommand::ExpireLease { .. });
+                let (resp, batch) = self
                     .mvcc
-                    .apply_lease_revoke(log_index, log_term, mid, id, false)
+                    .apply_lease_revoke(log_index, log_term, mid, id, expired)
                     .map_err(|e| e.to_wire_error())?;
                 self.core.lock().leases.remove(&id);
-                if let Some(wb) = watch_batch {
-                    self.watch_hub.publish(wb);
-                }
-                Ok(AppliedOutcome::LeaseRevoke(resp))
-            }
-            RaftCommand::ExpireLease { id } => {
-                let (resp, watch_batch) = self
-                    .mvcc
-                    .apply_lease_revoke(log_index, log_term, mid, id, true)
-                    .map_err(|e| e.to_wire_error())?;
-                self.core.lock().leases.remove(&id);
-                if let Some(wb) = watch_batch {
-                    self.watch_hub.publish(wb);
+                if let Some(events) = batch {
+                    self.watch_hub.publish(events);
                 }
                 Ok(AppliedOutcome::LeaseRevoke(resp))
             }
@@ -2173,7 +2024,7 @@ impl RaftNode {
             for timer in c.leases.values_mut() {
                 let secs = u64::try_from(timer.granted_ttl.max(1)).unwrap_or(1);
                 timer.expires_at = now + Duration::from_secs(secs);
-                timer.expire_proposed = false;
+                timer.closing = false;
             }
 
             let noop_idx = last_idx + 1;
@@ -2613,65 +2464,6 @@ impl RaftNode {
             self.apply_notify.notify_one();
             // Trigger immediate commit-index propagation to followers!
             self.replicate_notify.notify_waiters();
-        }
-    }
-
-    async fn run_lease_and_compaction_loop(
-        self: Arc<Self>,
-        mut shutdown_rx: watch::Receiver<bool>,
-    ) {
-        let mut tick = tokio::time::interval(Duration::from_millis(80));
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = tick.tick() => {
-                    // 1. Leader-ONLY deterministic lease expiration proposals.
-                    let expired_ids: Vec<i64> = {
-                        let mut c = self.core.lock();
-                        if c.role == RaftRole::Leader {
-                            let now = Instant::now();
-                            let mut ids = Vec::new();
-                            for (lid, entry) in &mut c.leases {
-                                if !entry.expire_proposed && now >= entry.expires_at {
-                                    entry.expire_proposed = true;
-                                    ids.push(*lid);
-                                }
-                            }
-                            ids
-                        } else {
-                            Vec::new()
-                        }
-                    };
-
-                    for lid in expired_ids {
-                        let node_c = Arc::clone(&self);
-                        let mut subs = self.subtasks.lock();
-                        while subs.try_join_next().is_some() {}
-                        if !*self.shutdown_tx.borrow() {
-                            subs.spawn(async move {
-                                if node_c.propose_command(RaftCommand::ExpireLease { id: lid }).await.is_err()
-                                    && let Some(entry) = node_c.core.lock().leases.get_mut(&lid)
-                                {
-                                    entry.expire_proposed = false;
-                                }
-                            });
-                        }
-                    }
-
-                    // 2. `BudgetPacer`-paced background MVCC physical compaction (paused when `is_dec()`).
-                    if let Some(pace_delay) = self.congestion.compaction_step_delay(16 * 1024)
-                        && let Ok(pruned) = self.mvcc.compact_step(64)
-                        && pruned > 0
-                        && pace_delay > Duration::ZERO
-                    {
-                        tokio::time::sleep(pace_delay.min(Duration::from_millis(20))).await;
-                    }
-                }
-            }
         }
     }
 }

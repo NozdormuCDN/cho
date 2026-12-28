@@ -20,6 +20,25 @@ impl RaftNode {
             }
             core.current_term
         };
+        match cmd {
+            RaftCommand::LeaseRevoke { id } => return self.propose_lease_end(id, term, None).await,
+            RaftCommand::ExpireLease { id } => {
+                let grant = self
+                    .core
+                    .lock()
+                    .leases
+                    .get(&id)
+                    .map(|entry| entry.grant_index)
+                    .ok_or(ChoWireError::LeaseNotFound { lease_id: id })?;
+                return self.propose_lease_end(id, term, Some(grant)).await;
+            }
+            RaftCommand::LeaseGrant { ttl, .. } if ttl > 9_000_000_000 => {
+                return Err(ChoWireError::InvalidArgument(
+                    "lease TTL exceeds maximum".to_owned(),
+                ));
+            }
+            _ => {}
+        }
         match &cmd {
             RaftCommand::Put(req) => req.validate(),
             RaftCommand::DeleteRange(req) => req.validate(),
@@ -57,6 +76,51 @@ impl RaftNode {
                 self.flush_proposals(batch, None);
             }
         }
+        self.await_outcome(rx).await
+    }
+
+    pub(super) async fn propose_lease_end(
+        &self,
+        id: i64,
+        term: u64,
+        expiry: Option<u64>,
+    ) -> Result<AppliedOutcome, ChoWireError> {
+        let cmd = if expiry.is_some() {
+            RaftCommand::ExpireLease { id }
+        } else {
+            RaftCommand::LeaseRevoke { id }
+        };
+        let payload =
+            postcard::to_stdvec(&cmd).map_err(|err| ChoWireError::Internal(err.to_string()))?;
+        let guard = self.proposal_flush_lock.lock().await;
+        let (tip, _) = self.wal.last_index_and_term();
+        self.wait_applied(tip).await?;
+        {
+            let mut core = self.core.lock();
+            if core.role != RaftRole::Leader
+                || core.current_term != term
+                || core.applied_index != tip
+            {
+                return Err(Self::not_leader_error_locked(&core));
+            }
+            let timer = core
+                .leases
+                .get_mut(&id)
+                .ok_or(ChoWireError::LeaseNotFound { lease_id: id })?;
+            if timer.closing
+                || expiry.is_some_and(|grant| {
+                    grant != timer.grant_index || timer.expires_at > std::time::Instant::now()
+                })
+            {
+                return Err(ChoWireError::Unavailable(
+                    "lease removal superseded".to_owned(),
+                ));
+            }
+            timer.closing = true;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.flush_proposals(vec![QueuedProposal { term, payload, tx }], Some(tip));
+        drop(guard);
         self.await_outcome(rx).await
     }
 

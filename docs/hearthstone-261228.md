@@ -8,9 +8,13 @@ Capture the output of `cho storage manifest` at packaging time for each verified
 
 Keep the [host reader gate][host] in force. A missing contract, an unknown format or a failed read requires manual qualification. For a migration, rehearse both readers and preservation of writes through fallback before scheduling activation.
 
-## Transaction handoff
+## API and state transfer
 
 Qualify every possible leader before admitting transactions that rely on strict revision checks or nested comparisons. During a mixed-build rollout an older leader can still accept operations the new leader would reject. Drain those clients again before fallback. Review existing application records with their owners if earlier clients attempted invalid transactions. Recovery preserves the committed decisions and their Watch history. See [proposal ordering][proposals] and [transaction execution][transactions].
+
+Upgrade senders and receivers before relying on extended [native query or Watch options][native]. Check that replicas can catch up from retained logs during a rolling upgrade. Use an upgraded source for [snapshot transfer][snapshots] when event order or previous values matter. Older snapshots can lack the original order within a revision or a predecessor at the compaction floor. Preserve the source volume until the receiving member has replayed the retained Watch range successfully.
+
+Require a current quorum for [KeepAlive][leases]. Retry an unavailable renewal through the current leader and check the lease and attached keys after a takeover.
 
 ## Per-node handoff
 
@@ -28,6 +32,9 @@ Use `cho ctl ready` for a bounded local status and MVCC read over the configured
 [config]: ../src/server/config.rs
 [proposals]: ../src/raft/node/proposal.rs
 [transactions]: ../src/storage/mvcc/transaction.rs
+[native]: ../src/proto/native.rs
+[snapshots]: ../src/storage/mvcc/snapshot.rs
+[leases]: ../src/raft/node/lease.rs
 [format]: ../src/storage/mvcc.rs
 [contract]: ../src/bin/cho/storage.rs
 [host]: https://github.com/NozdormuCDN/hearthstone/blob/0ac12aa2be3bd11c724d42e67edd619fe21291c3/src/daemon/release.rs
