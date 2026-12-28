@@ -38,8 +38,6 @@ pub struct CongestionTelemetry {
     pub is_dec: bool,
     /// Current `ProbEngine` congestion window in bytes.
     pub cwnd: u32,
-    /// Computed adaptive WAL group-commit window in microseconds.
-    pub group_commit_delay_us: u64,
     /// `true` when background MVCC compaction is paused (`is_dec == true`).
     pub compaction_paused: bool,
     /// Active client write admission concurrency ceiling.
@@ -58,8 +56,8 @@ struct ControllerState {
     samples: u64,
 }
 
-/// Adaptive storage congestion controller coupling WAL group-commit delay, `BudgetPacer`-paced
-/// background compaction, and client write backpressure to `windlord-prob`.
+/// Adaptive storage congestion controller coupling `BudgetPacer`-paced
+/// background compaction and client write backpressure to `windlord-prob`.
 #[derive(Debug)]
 pub struct ChoCongestionController {
     state: Mutex<ControllerState>,
@@ -77,6 +75,11 @@ impl Default for ChoCongestionController {
 }
 
 impl ChoCongestionController {
+    #[cfg(all(test, feature = "raft"))]
+    pub(crate) fn io_samples(&self) -> u64 {
+        self.state.lock().samples
+    }
+
     /// Creates a new [`ChoCongestionController`] with client write concurrency bounds
     /// `[min_write_concurrency, max_write_concurrency]`.
     #[must_use]
@@ -109,7 +112,7 @@ impl ChoCongestionController {
         self.state.lock().params
     }
 
-    /// Records a completed WAL or `redb` I/O operation and updates `ProbEngine`, `BudgetPacer`,
+    /// Records a completed WAL or recovery image I/O operation and updates `ProbEngine`, `BudgetPacer`,
     /// and the client write admission limit.
     pub fn observe_io(
         &self,
@@ -172,13 +175,11 @@ impl ChoCongestionController {
 
             let new_limit = self.compute_write_limit(&st.engine, params);
             let prev_limit = self.effective_limit.swap(new_limit, Ordering::AcqRel);
-            let delay = compute_group_commit_delay(st.engine.cong_q, st.engine.is_dec());
             let snap_tel = CongestionTelemetry {
                 cong_q: st.engine.cong_q,
                 cong_q_ema: st.engine.cong_q_ema,
                 is_dec: st.engine.is_dec(),
                 cwnd: st.engine.cwnd,
-                group_commit_delay_us: u64::try_from(delay.as_micros()).unwrap_or(u64::MAX),
                 compaction_paused: st.engine.is_dec(),
                 effective_write_limit: new_limit,
             };
@@ -209,16 +210,6 @@ impl ChoCongestionController {
             .clamp(self.min_write_concurrency, self.max_write_concurrency)
     }
 
-    /// Returns the current adaptive WAL group-commit window:
-    /// - `0 µs` when `!is_dec() && cong_q <= Q_LOW_U16`
-    /// - linear `100 µs .. 1 ms` in `Q_LOW_U16 .. Q_HIGH_U16`
-    /// - `2 ms .. 5 ms` when `is_dec()`
-    #[must_use]
-    pub fn group_commit_delay(&self) -> Duration {
-        let st = self.state.lock();
-        compute_group_commit_delay(st.engine.cong_q, st.engine.is_dec())
-    }
-
     /// Computes the `BudgetPacer` inter-step delay for background MVCC compaction of `chunk_bytes`.
     /// Returns `None` (`paused`) when `ProbEngine::is_dec()` is active so foreground reads/writes
     /// receive uncontested NVMe bandwidth.
@@ -247,13 +238,11 @@ impl ChoCongestionController {
     #[must_use]
     pub fn telemetry(&self) -> CongestionTelemetry {
         let st = self.state.lock();
-        let delay = compute_group_commit_delay(st.engine.cong_q, st.engine.is_dec());
         CongestionTelemetry {
             cong_q: st.engine.cong_q,
             cong_q_ema: st.engine.cong_q_ema,
             is_dec: st.engine.is_dec(),
             cwnd: st.engine.cwnd,
-            group_commit_delay_us: u64::try_from(delay.as_micros()).unwrap_or(u64::MAX),
             compaction_paused: st.engine.is_dec(),
             effective_write_limit: self.effective_limit.load(Ordering::Acquire),
         }
@@ -302,27 +291,6 @@ impl ChoCongestionController {
         };
         self.effective_limit.store(new_limit, Ordering::Release);
         self.write_notify.notify_waiters();
-    }
-}
-
-/// Pure integer calculation of the adaptive group-commit delay from `(cong_q, is_dec)`.
-#[must_use]
-pub fn compute_group_commit_delay(cong_q: u16, is_dec: bool) -> Duration {
-    if is_dec {
-        // Linear 2..5 ms (2000..5000 µs) across [Q_LOW_U16, 65535].
-        let numer = u64::from(cong_q.saturating_sub(Q_LOW_U16)) * 3_000;
-        let denom = u64::from(65_535u16 - Q_LOW_U16);
-        let us = 2_000 + (numer / denom.max(1));
-        Duration::from_micros(us.clamp(2_000, 5_000))
-    } else if cong_q <= Q_LOW_U16 {
-        Duration::ZERO
-    } else {
-        // Linear 100 µs .. 1000 µs (1 ms) across (Q_LOW_U16 .. Q_HIGH_U16].
-        let clamped_q = cong_q.min(Q_HIGH_U16);
-        let numer = u64::from(clamped_q - Q_LOW_U16) * 900;
-        let denom = u64::from(Q_HIGH_U16 - Q_LOW_U16);
-        let us = 100 + (numer / denom.max(1));
-        Duration::from_micros(us.clamp(100, 1_000))
     }
 }
 

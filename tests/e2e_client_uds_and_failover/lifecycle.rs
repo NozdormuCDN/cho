@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 
 use cho::client::ChoClient;
 use cho::proto::PutRequest;
-use cho::{ChoDaemonToml, ChoNodeHandle};
+use cho::{ChoDaemonToml, ChoNodeConfig, ChoNodeHandle};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -30,12 +30,46 @@ fn success(out: &Output) -> Value {
 }
 
 #[test]
+fn daemon_wan_profile_leaves_time_for_a_peer_round_trip() {
+    use cho::raft::RaftConfig;
+    use openraft::network::RPCOption;
+
+    let dir = tempdir().unwrap();
+    let config = fs::read_to_string(write_config(dir.path())).unwrap();
+    let defaults = RaftConfig::default();
+    for (profile, expected) in [
+        ("lan", defaults.clone()),
+        ("wan", defaults.with_wan_profile()),
+    ] {
+        let parsed = ChoDaemonToml::from_toml_str(&format!(
+            "peer_profile = \"{profile}\"\nmax_pipeline_inflight = 4\n{config}"
+        ))
+        .unwrap()
+        .into_node_config()
+        .unwrap();
+        assert_eq!(parsed.heartbeat_interval, expected.heartbeat_interval);
+        assert_eq!(parsed.election_timeout_min, expected.election_timeout_min);
+        assert_eq!(parsed.election_timeout_max, expected.election_timeout_max);
+        assert_eq!(parsed.max_pipeline_inflight, 4);
+        if profile == "wan" {
+            assert!(
+                RPCOption::new(parsed.heartbeat_interval)
+                    .soft_ttl()
+                    .as_millis()
+                    > 250
+            );
+            assert!(parsed.election_timeout_min >= parsed.heartbeat_interval * 3);
+        }
+    }
+}
+
+#[test]
 fn reader_contract_requires_both_directions() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
     let manifest = run(dir, &["storage", "manifest"]);
     let current = success(&manifest);
-    assert_eq!(current["writer"], 1);
+    assert_eq!(current["writer"], 5);
     let check = |candidate: &Value| {
         fs::write(dir.join("candidate"), candidate.to_string()).unwrap();
         run(dir, &["storage", "manifest", "--check", "candidate"])
@@ -43,8 +77,8 @@ fn reader_contract_requires_both_directions() {
     assert_eq!(success(&check(&current)), current);
     for (field, value) in [
         ("schema", json!(2)),
-        ("writer", json!(2)),
-        ("readers", json!([2])),
+        ("writer", json!(1)),
+        ("readers", json!([1])),
     ] {
         let mut other = current.clone();
         other[field] = value;
@@ -141,7 +175,7 @@ async fn offline_checkpoint_checks_the_stopped_volume_without_repair_or_creation
     assert_eq!(point["revision"], record.header.revision);
     assert_eq!(point["cluster_id"], 42);
     assert_eq!(point["member_id"], 7);
-    assert_eq!(point["commit_index"], 1);
+    assert_eq!(point["commit_index"], 3);
     assert!(!point.to_string().contains("private-value"));
     let path = dir.join("point");
     fs::write(&path, &captured.stdout).unwrap();
@@ -175,7 +209,29 @@ async fn offline_checkpoint_checks_the_stopped_volume_without_repair_or_creation
 }
 
 #[tokio::test]
-async fn new_and_legacy_formats_open_but_unknown_formats_fail_closed() {
+async fn unsupported_volumes_remain_untouched_before_key_generation() {
+    for leftover in ["mvcc.redb", "mvcc.manifest.5-2.segment", "mvcc.manifest"] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let config = write_config(dir);
+        let volume = dir.join("data");
+        fs::create_dir(&volume).unwrap();
+        fs::write(volume.join(leftover), b"preserve me").unwrap();
+        let daemon = ChoDaemonToml::from_toml_path(&config).unwrap();
+        assert!(daemon.into_node_config().is_err(), "{leftover}");
+        let mut node = ChoNodeConfig::single_node(&volume, make_tls_bundle().0);
+        node.grpc_listen_addr.set_port(0);
+        node.peer_listen_addr.set_port(0);
+        node.unix_socket_path = None;
+        assert!(ChoNodeHandle::start_node(node).await.is_err());
+        assert_eq!(fs::read_dir(&volume).unwrap().count(), 1);
+        assert_eq!(fs::read(volume.join(leftover)).unwrap(), b"preserve me");
+        assert!(!dir.join("kek").exists());
+    }
+}
+
+#[tokio::test]
+async fn only_the_openraft_epoch_can_be_opened() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
     let path = write_config(dir);
@@ -194,29 +250,20 @@ async fn new_and_legacy_formats_open_but_unknown_formats_fail_closed() {
         .await
         .unwrap();
     node.shutdown().await.unwrap();
-    let change_format = |value: Option<u8>| {
-        let db = redb::Database::open(dir.join("data/mvcc.redb")).unwrap();
-        let txn = db.begin_write().unwrap();
-        {
-            let mut meta = txn
-                .open_table(redb::TableDefinition::<&str, &[u8]>::new("cho_meta"))
-                .unwrap();
-            if let Some(version) = value {
-                meta.insert("format", [version].as_slice()).unwrap();
-            } else {
-                assert_eq!(meta.remove("format").unwrap().unwrap().value(), &[1]);
-            }
-        }
-        txn.commit().unwrap();
-    };
+    let manifest = dir.join("data/mvcc.manifest");
     let config = ChoDaemonToml::from_toml_path(&path).unwrap();
     let proof = cho::server::Checkpoint::capture(&config, KEY).unwrap();
-    change_format(None);
     proof.verify(&config).unwrap();
-    start().await.unwrap().shutdown().await.unwrap();
-    change_format(Some(99));
-    assert!(proof.verify(&config).is_err());
-    assert!(start().await.is_err());
+    let mut bytes = fs::read(&manifest).unwrap();
+    for epoch in [1, 2, 3, 4, 99] {
+        bytes[4] = epoch;
+        let checksum = crc32fast::hash(&bytes[4..]);
+        bytes[..4].copy_from_slice(&checksum.to_le_bytes());
+        fs::write(&manifest, &bytes).unwrap();
+        assert!(proof.verify(&config).is_err());
+        assert!(start().await.is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), bytes);
+    }
     assert!(!dir.join("run/cho.sock").exists());
 }
 
@@ -282,10 +329,90 @@ async fn local_readiness_survives_missing_quorum_and_checks_restored_records() {
     let isolated = ChoNodeHandle::start_node(cfg).await.unwrap();
     assert_eq!(success(&ready())["leader"], 0);
     assert!(!check().status.success());
-    let volume = dir.join("isolated/mvcc.redb");
+    let volume = dir.join("isolated/mvcc.manifest");
     fs::rename(&volume, dir.join("detached")).unwrap();
     let missing = ready();
     fs::rename(dir.join("detached"), volume).unwrap();
     isolated.shutdown().await.unwrap();
     assert!(!missing.status.success());
+}
+
+#[tokio::test]
+async fn a_stopped_volume_cannot_silently_change_its_raft_identity() {
+    let dir = tempdir().unwrap();
+    let path = write_config(dir.path());
+    let mut cfg = ChoDaemonToml::from_toml_path(&path)
+        .unwrap()
+        .into_node_config()
+        .unwrap();
+    let node = ChoNodeHandle::start_node(cfg.clone()).await.unwrap();
+    node.shutdown().await.unwrap();
+    cfg.node_id += 1;
+    let result = ChoNodeHandle::start_node(cfg).await;
+    if let Ok(node) = result {
+        node.shutdown().await.unwrap();
+        panic!("volume accepted another member ID");
+    }
+}
+
+#[tokio::test]
+async fn missing_wal_or_lock_cannot_be_recreated_under_an_applied_image() {
+    for missing in [
+        "mvcc.manifest.lock",
+        "wal/wal_seg_00000001.dat",
+        "zero-vote",
+    ] {
+        let tmp = tempdir().unwrap();
+        let path = write_config(tmp.path());
+        let cfg = ChoDaemonToml::from_toml_path(&path)
+            .unwrap()
+            .into_node_config()
+            .unwrap();
+        let node = ChoNodeHandle::start_node(cfg.clone()).await.unwrap();
+        node.shutdown().await.unwrap();
+        let volume = &cfg.data_dir;
+        let manifest = fs::read(volume.join("mvcc.manifest")).unwrap();
+        let orphan = volume.join("mvcc.manifest.tmp");
+        fs::write(&orphan, b"preserve").unwrap();
+        if missing == "zero-vote" {
+            fs::write(volume.join("wal/wal_seg_00000001.dat"), [0; 4096]).unwrap();
+        } else {
+            fs::remove_file(volume.join(missing)).unwrap();
+        }
+        assert!(
+            ChoNodeHandle::start_node(cfg.clone()).await.is_err(),
+            "{missing}"
+        );
+        assert!(!volume.join(missing).exists());
+        assert_eq!(fs::read(orphan).unwrap(), b"preserve");
+        assert_eq!(fs::read(volume.join("mvcc.manifest")).unwrap(), manifest);
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_wal_with_the_same_commit_index_cannot_be_paired_with_a_manifest() {
+    let dir = tempdir().unwrap();
+    let config = ChoDaemonToml::from_toml_path(&write_config(dir.path())).unwrap();
+    let first = config.clone().into_node_config().unwrap();
+    let mut other = first.clone();
+    other.data_dir = dir.path().join("other");
+    other.cluster_id += 1;
+    for cfg in [&first, &other] {
+        let node = ChoNodeHandle::start_node(cfg.clone()).await.unwrap();
+        let client = ChoClient::connect_unix(cfg.unix_socket_path.as_ref().unwrap())
+            .await
+            .unwrap();
+        client
+            .put(PutRequest::new(
+                KEY.as_bytes().to_vec(),
+                cfg.cluster_id.to_le_bytes().to_vec(),
+            ))
+            .await
+            .unwrap();
+        node.shutdown().await.unwrap();
+    }
+    fs::rename(first.data_dir.join("wal"), dir.path().join("own")).unwrap();
+    fs::rename(other.data_dir.join("wal"), first.data_dir.join("wal")).unwrap();
+    assert!(cho::server::Checkpoint::capture(&config, KEY).is_err());
+    assert!(ChoNodeHandle::start_node(first).await.is_err());
 }

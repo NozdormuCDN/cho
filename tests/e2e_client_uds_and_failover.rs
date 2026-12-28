@@ -1,5 +1,5 @@
 //! `ChoClient` Unix Domain Socket (`/run/cho/cho.sock`) fast-path, hybrid UDS -> mTLS H2 failover,
-//! and amortized `redb` crash-recovery WAL replay tests.
+//! and crash recovery from a stale manifest and WAL tests.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -193,7 +193,7 @@ async fn cho_client_unix_socket_and_tls_failover() {
 }
 
 #[tokio::test]
-async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encryption() {
+async fn crash_recovery_replays_wal_over_stale_manifest_with_secrets_encryption() {
     let tmp = tempdir().unwrap();
     let (tls, _ca, _cert, _key) = make_tls_bundle();
     let data_dir = tmp.path().join("crash_node");
@@ -211,8 +211,7 @@ async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encry
         cfg
     };
 
-    // Phase 1: write 10 initial keys, force a durable redb checkpoint, and snapshot the stale redb file.
-    let stale_redb_copy = tmp.path().join("stale_mvcc.redb");
+    let stale_manifest = tmp.path().join("stale_mvcc.manifest");
     {
         let node = ChoNodeHandle::start_node(make_cfg(tls.clone()))
             .await
@@ -228,9 +227,8 @@ async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encry
                 .unwrap();
         }
         node.raft().mvcc().flush_durable().unwrap();
-        fs::copy(data_dir.join("mvcc.redb"), &stale_redb_copy).unwrap();
+        fs::copy(data_dir.join("mvcc.manifest"), &stale_manifest).unwrap();
 
-        // Phase 2: write 30 MORE mutations (including encrypted K8s Secrets!) persisted in RegionWal.
         for i in 10..35u32 {
             client
                 .put(PutRequest::new(
@@ -243,17 +241,20 @@ async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encry
         node.shutdown().await.unwrap();
     }
 
-    // Simulate sudden power loss before amortized `redb` checkpoint by restoring `stale_mvcc.redb`
-    // (which only has applied_log_index == 10, missing log entries 11..=35 that live only in `wal/`!).
-    fs::copy(&stale_redb_copy, data_dir.join("mvcc.redb")).unwrap();
+    let secret = b"top-secret-token-";
+    for entry in fs::read_dir(data_dir.join("wal")).unwrap() {
+        let contents = fs::read(entry.unwrap().path()).unwrap();
+        assert!(!contents.windows(secret.len()).any(|bytes| bytes == secret));
+    }
+    fs::copy(&stale_manifest, data_dir.join("mvcc.manifest")).unwrap();
 
-    // Phase 3: restart node -> RegionWal replay MUST deterministically restore all 35 keys & revisions!
     let recovered = ChoNodeHandle::start_node(make_cfg(tls)).await.unwrap();
     let client = ChoClient::connect_unix(&sock_path).await.unwrap();
 
     let st = client.status().await.unwrap();
     assert_eq!(st.header.revision, 36);
-    assert_eq!(st.raft_applied_index, 35);
+    assert_eq!(st.raft_applied_index, 38);
+    assert_eq!(st.raft_index, st.raft_applied_index);
 
     let secrets = client
         .range(RangeRequest::prefix(b"/registry/secrets/default/".to_vec()))
@@ -376,7 +377,7 @@ async fn cho_daemon_hearthstone_toml_auto_kek_uds_perms_and_sigterm_graceful_flu
          tls_key_path = \"{}\"\n\
          wal_region_bytes = 2097152\n\
          l1_cache_max_bytes = 16777216\n\
-         prob_tick_scale = 10\n",
+         peer_profile = \"lan\"\n",
         data_dir.display(),
         kek_path.display(),
         run_sock.display(),
@@ -391,10 +392,8 @@ async fn cho_daemon_hearthstone_toml_auto_kek_uds_perms_and_sigterm_graceful_flu
     #[cfg(target_os = "linux")]
     let receive = notifications(&mut command);
     let mut child = command
-        .arg("daemon")
-        .arg("--config")
+        .args(["daemon", "--config"])
         .arg(&toml_path)
-        .stderr(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -419,6 +418,13 @@ async fn cho_daemon_hearthstone_toml_auto_kek_uds_perms_and_sigterm_graceful_flu
     // Write a K8s Secret through UDS (encrypted at rest under `SecretsOnly` with the auto-generated KEK),
     // then send `SIGTERM` (`hearthd` PID 1 supervisor stop signal) and verify clean exit `0` + `cho.sock` unlink!
     let client = ChoClient::connect_unix(&run_sock).await.unwrap();
+    let members = client.member_list(true).await.unwrap().members;
+    assert_eq!(members.len(), 1);
+    for url in [&members[0].peer_urls[0], &members[0].client_urls[0]] {
+        let advertised = url::Url::parse(url).unwrap();
+        assert_eq!(advertised.host_str(), Some("127.0.0.1"));
+        assert!(advertised.port().is_some_and(|port| port > 0));
+    }
     client
         .put(PutRequest::new(
             b"/registry/secrets/default/tpm-sealed".to_vec(),

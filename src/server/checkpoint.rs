@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 use super::{ChoDaemonToml, ChoError, config};
 use crate::client::ChoClient;
 use crate::proto::{ClusterMember, KeyValue, MaintenanceStatus, RangeRequest};
-use crate::raft::RaftCommand;
+use crate::raft::LogPayload;
 use crate::storage::mvcc::READABLE_FORMATS;
 use crate::storage::{StorageError, ValueCipher, mvcc::checkpoint, wal};
 
@@ -100,16 +100,16 @@ impl Checkpoint {
     #[doc = "# Errors"]
     #[doc = "Fails on missing or unreadable data, identity mismatch or an incomplete checkpoint."]
     pub fn capture(config: &ChoDaemonToml, key: &str) -> Result<Self, ChoError> {
-        let db = redb::ReadOnlyDatabase::open(config.data_dir.join(config::MVCC_FILE))
-            .map_err(|err| StorageError::Redb(err.to_string()))?;
+        let manifest = config.data_dir.join(config::MVCC_FILE);
         let (mode, kek) = config.encryption(false)?;
         let cipher = ValueCipher::new(mode, kek.as_ref())?;
         let checkpoint::Record {
+            lock: _lock,
             format,
             meta,
             mut members,
             kv,
-        } = checkpoint::read(&db, &cipher, key.as_bytes())?;
+        } = checkpoint::read(&manifest, &cipher, config.node_id, key.as_bytes())?;
         members.sort_unstable_by_key(|m| m.id);
         if meta.cluster_id != config.cluster_id
             || config.node_id == 0
@@ -124,8 +124,13 @@ impl Checkpoint {
             &config.data_dir.join(config::WAL_DIR),
             meta.applied_log_index,
             meta.applied_log_term,
+            &cipher,
+            Some(wal::VolumeId {
+                cluster: meta.cluster_id,
+                member: config.node_id,
+            }),
             |bytes| {
-                let (_, trailing) = postcard::take_from_bytes::<RaftCommand>(bytes)?;
+                let (_, trailing) = postcard::take_from_bytes::<LogPayload>(bytes)?;
                 if !trailing.is_empty() {
                     return Err(StorageError::Integrity(
                         "unrecognized Raft command data".to_owned(),

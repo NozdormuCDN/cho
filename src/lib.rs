@@ -1,14 +1,14 @@
 //! Standalone pure-Rust `etcd v3`-compatible distributed consensus store powered by `windlord`
-//! QUIC (`SSCP-PROB`) WAN replication, three-tier storage (`RegionWal` + `S3-FIFO` + `redb` MVCC),
+//! QUIC (`SSCP-PROB`) WAN replication, a sequential `RegionWal` and versioned radix indexes,
 //! and `aws-lc-rs` `AES-256-GCM` envelope encryption.
 //!
 //! Feature flags:
 //! - `proto`: canonical MVCC/RPC types, zero-`protoc` `etcd v3` Protobuf wire codec, gRPC framing,
 //!   and `postcard` fast-path framing.
 //! - `client`: async Unix Domain Socket and mTLS HTTP/2 `postcard` fast-path client.
-//! - `storage`: three-tier storage engine (`RegionWal`, `ShardedS3Fifo`, `RedbMvccEngine`) and
+//! - `storage`: durable storage (`RegionWal`, `MvccEngine`) and
 //!   `windlord::prob` NVMe congestion controller.
-//! - `raft`: Raft consensus engine, linearizable `ReadIndex`, zero-gap `WatchHub`, and native
+//! - `raft`: `OpenRaft` consensus, linearizable `ReadIndex`, zero-gap `WatchHub`, and native
 //!   `:2380` QUIC peer transport backed by `windlord::quinn`.
 //! - `server`: node lifecycle handle, `:2379` `etcd v3` mTLS gRPC server, and UDS fast-path server.
 //! - `cli`: `cho` daemon & `cho ctl` command-line binary.
@@ -18,9 +18,11 @@
 pub mod proto;
 
 #[cfg(feature = "storage")]
+#[doc = "Ordered WAL, in-memory MVCC, snapshots and admission control."]
 pub mod storage;
 
 #[cfg(feature = "raft")]
+#[doc = "Single-group `OpenRaft` consensus and replicated state."]
 pub mod raft;
 
 #[cfg(feature = "client")]

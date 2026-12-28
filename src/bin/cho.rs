@@ -203,15 +203,21 @@ async fn run_daemon(config_path: &Path) -> Result<(), ChoError> {
         handle.local_peer_addr(),
         handle.unix_socket_path()
     );
+    let stop = async {
+        tokio::select! {
+            () = wait_for_shutdown_signal() => {}
+            () = handle.raft().stopping() => {}
+        }
+    };
     let result = if let Some(supervisor) = supervisor {
         let result = tokio::select! {
             biased;
-            () = wait_for_shutdown_signal() => Ok(()),
+            () = stop => Ok(()),
             outcome = supervisor.monitor(&handle) => outcome,
         };
         result.and(supervisor.stopping())
     } else {
-        wait_for_shutdown_signal().await;
+        stop.await;
         Ok(())
     };
     handle.shutdown().await?;
@@ -315,7 +321,7 @@ async fn run_ctl(args: CtlArgs) -> Result<(), ChoError> {
                     revision: rev,
                     serializable: false,
                     keys_only,
-                    count_only: false,
+                    ..RangeRequest::default()
                 })
                 .await?;
             for kv in resp.kvs {

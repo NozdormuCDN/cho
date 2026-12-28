@@ -52,22 +52,21 @@ pub enum FastRpcError {
 ///
 /// Returns [`FastRpcError`] if serialization fails or exceeds `max_bytes`.
 pub fn encode_fast_frame<T: Serialize>(msg: &T, max_bytes: usize) -> Result<Bytes, FastRpcError> {
-    let payload = postcard::to_stdvec(msg)?;
-    if payload.len() > max_bytes {
-        return Err(FastRpcError::FrameTooLarge {
-            len: payload.len(),
-            max: max_bytes,
-        });
-    }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| FastRpcError::FrameTooLarge {
-        len: payload.len(),
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&FAST_FRAME_MAGIC);
+    frame.put_u32_le(0);
+    postcard::to_io(msg, &mut frame)?;
+    let len = frame.len() - FAST_HEADER_LEN;
+    let too_large = FastRpcError::FrameTooLarge {
+        len,
         max: max_bytes,
-    })?;
-    let mut out = BytesMut::with_capacity(FAST_HEADER_LEN + payload.len());
-    out.extend_from_slice(&FAST_FRAME_MAGIC);
-    out.put_u32_le(len_u32);
-    out.extend_from_slice(&payload);
-    Ok(out.freeze())
+    };
+    if len > max_bytes {
+        return Err(too_large);
+    }
+    let encoded = u32::try_from(len).map_err(|_| too_large)?;
+    frame[4..FAST_HEADER_LEN].copy_from_slice(&encoded.to_le_bytes());
+    Ok(frame.into())
 }
 
 /// Decodes a single complete fast-path frame into `T`.

@@ -1,5 +1,5 @@
 //! `cho` library entry point exposing [`ChoNodeConfig`], [`ChoTlsConfig`], [`ChoNodeHandle`],
-//! and [`start_node`] to run `:2379` `etcd v3` mTLS gRPC, `:2380` Raft peer mTLS H2, and
+//! and [`start_node`] to run `:2379` `etcd v3` mTLS gRPC, `:2380` `OpenRaft` peer mTLS QUIC, and
 //! `/run/cho/cho.sock` Unix Domain Socket `postcard` fast-path servers simultaneously.
 
 mod checkpoint;
@@ -13,22 +13,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::raft::{RaftConfig, RaftNode};
-use crate::storage::{ChoCongestionController, MvccConfig, RedbMvccEngine, RegionWal};
+use crate::storage::{ChoCongestionController, MvccConfig, MvccEngine};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 
 pub use checkpoint::{Checkpoint, probe_local};
-pub use config::{ChoDaemonToml, ChoError, ChoNodeConfig, ChoTlsConfig};
+pub use config::{ChoDaemonToml, ChoError, ChoNodeConfig, ChoTlsConfig, PeerProfile};
 
 /// Running `cho` consensus node handle owning the `:2379` mTLS gRPC/fast-path listener, `:2380`
-/// Raft peer mTLS H2 listener, optional Unix Domain Socket server, and storage engine.
+/// `OpenRaft` peer mTLS QUIC listener, optional Unix Domain Socket server, and storage engine.
 #[derive(Debug)]
 pub struct ChoNodeHandle {
     local_grpc_addr: SocketAddr,
     local_peer_addr: SocketAddr,
     unix_socket_path: Option<PathBuf>,
     raft: Arc<RaftNode>,
-    shutdown_tx: watch::Sender<bool>,
     server_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -38,8 +36,9 @@ impl ChoNodeHandle {
     /// # Errors
     ///
     /// Returns [`ChoError`] if binding `:2379` / `:2380` / UDS, opening `RegionWal` or
-    /// `RedbMvccEngine`, or configuring `aws-lc-rs` mTLS fails.
+    /// `MvccEngine`, or configuring `aws-lc-rs` mTLS fails.
     pub async fn start_node(mut config: ChoNodeConfig) -> Result<Self, ChoError> {
+        config::is_fresh_volume(&config.data_dir)?;
         fs::create_dir_all(&config.data_dir)?;
 
         let grpc_listener = TcpListener::bind(config.grpc_listen_addr).await?;
@@ -47,15 +46,23 @@ impl ChoNodeHandle {
         let local_grpc_addr = grpc_listener.local_addr()?;
         let local_peer_addr = peer_udp.local_addr()?;
 
-        if config.advertise_client_urls.is_empty() {
-            config
-                .advertise_client_urls
-                .push(format!("https://{local_grpc_addr}"));
-        }
-        if config.advertise_peer_urls.is_empty() {
-            config
-                .advertise_peer_urls
-                .push(format!("quic://{local_peer_addr}"));
+        for (urls, scheme, bound) in [
+            (&mut config.advertise_client_urls, "https", local_grpc_addr),
+            (&mut config.advertise_peer_urls, "quic", local_peer_addr),
+        ] {
+            if urls.is_empty() {
+                urls.push(format!("{scheme}://{bound}"));
+            }
+            for url in urls {
+                let mut parsed =
+                    url::Url::parse(url).map_err(|e| ChoError::Config(e.to_string()))?;
+                if parsed.port() == Some(0) {
+                    parsed.set_port(Some(bound.port())).map_err(|()| {
+                        ChoError::Config(format!("invalid advertised address {url}"))
+                    })?;
+                    *url = parsed.into();
+                }
+            }
         }
 
         for member in &mut config.initial_cluster {
@@ -72,22 +79,19 @@ impl ChoNodeHandle {
         let congestion = Arc::new(ChoCongestionController::default());
         let db_path = config.data_dir.join(config::MVCC_FILE);
         let wal_dir = config.data_dir.join(config::WAL_DIR);
-        if db_path.try_exists()? != wal_dir.try_exists()? {
-            return Err(ChoError::Config(
-                "incomplete Cho volume: expected mvcc.redb and wal together".to_owned(),
-            ));
-        }
         let mut mvcc_cfg = MvccConfig::new(db_path, config.cluster_id);
         mvcc_cfg.encrypt_mode = config.encrypt_mode;
         mvcc_cfg.encryption_key = config.encryption_key;
         mvcc_cfg.l1_max_bytes = config.l1_cache_max_bytes;
+        mvcc_cfg.spill_history = config.spill_history;
         mvcc_cfg.l1_max_entries = config.l1_cache_max_entries;
-        let mvcc = Arc::new(RedbMvccEngine::open(mvcc_cfg, Arc::clone(&congestion))?);
-        let wal = Arc::new(RegionWal::open(
+        let (mvcc, wal) = MvccEngine::open_volume(
+            mvcc_cfg,
+            Arc::clone(&congestion),
+            config.node_id,
             wal_dir,
             config.wal_segment_size_bytes,
-            Arc::clone(&congestion),
-        )?);
+        )?;
         fs::File::open(&config.data_dir)?.sync_all()?;
 
         let raft_tls = config.tls.to_raft_material();
@@ -103,16 +107,22 @@ impl ChoNodeHandle {
             election_timeout_max: config.election_timeout_max,
             heartbeat_interval: config.heartbeat_interval,
             snapshot_threshold_entries: config.snapshot_threshold_entries,
-            snapshot_chunk_bytes: 64 * 1024,
             watch_broadcast_capacity: config.watch_broadcast_capacity,
-            enable_sscp_prob_tcp_cc: config.enable_sscp_prob_tcp_cc,
             max_pipeline_inflight: config.max_pipeline_inflight,
             peer_max_window_bytes: config.peer_max_window_bytes,
         };
 
-        let raft = RaftNode::start(raft_cfg, wal, mvcc, congestion, &raft_tls, peer_udp)?;
+        let raft = RaftNode::start(
+            raft_cfg,
+            Arc::new(wal),
+            Arc::new(mvcc),
+            congestion,
+            &raft_tls,
+            peer_udp,
+        )
+        .await?;
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown_rx = raft.shutdown_tx.subscribe();
         let mut server_tasks = Vec::with_capacity(2);
 
         let grpc_task = grpc_server::spawn_client_mtls_server(
@@ -134,7 +144,6 @@ impl ChoNodeHandle {
             local_peer_addr,
             unix_socket_path: config.unix_socket_path,
             raft,
-            shutdown_tx,
             server_tasks,
         })
     }
@@ -167,9 +176,9 @@ impl ChoNodeHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`ChoError`] if flushing WAL or `redb` fails.
+    /// Returns [`ChoError`] if flushing WAL or the state image fails.
     pub async fn shutdown(self) -> Result<(), ChoError> {
-        let _ = self.shutdown_tx.send(true);
+        self.raft.request_stop();
         for task in self.server_tasks {
             let _ = task.await;
         }

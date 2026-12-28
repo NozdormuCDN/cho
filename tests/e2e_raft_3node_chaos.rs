@@ -3,7 +3,7 @@
 //!    keys, and verifies replication across all 3 replicas.
 //! 2. Kills the active Leader node abruptly and verifies automatic new Leader election in `< 2s`.
 //! 3. Continues writes and watches without data loss via `ChoClient` multi-endpoint failover.
-//! 4. Restarts the killed node on its persistent WAL/`redb` directory and verifies catch-up.
+//! 4. Restarts the killed node on its persistent volume and verifies catch-up.
 //! 5. Dynamically boots a 4th node as a Raft `Learner`, runs `MemberAdd(is_learner = true)`,
 //!    verifies log/snapshot catch-up, runs `MemberPromote`, and verifies full 4-voter quorum!
 
@@ -103,12 +103,12 @@ fn build_ha_node_config(
         wal_segment_size_bytes: 32 * 1024,
         l1_cache_max_bytes: 2 * 1024 * 1024,
         l1_cache_max_entries: 1024,
+        spill_history: true,
         watch_broadcast_capacity: 256,
         election_timeout_min: Duration::from_millis(160),
         election_timeout_max: Duration::from_millis(290),
         heartbeat_interval: Duration::from_millis(40),
         snapshot_threshold_entries: 24, // Low threshold so WAL snapshot compaction & InstallSnapshot also get exercised!
-        enable_sscp_prob_tcp_cc: true,
         max_pipeline_inflight: 16,
         peer_max_window_bytes: windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
     }
@@ -347,24 +347,6 @@ async fn three_node_ha_raft_chaos_leader_kill_rejoin_and_learner_promote() {
     let n4_grpc = reserve_local_port();
     let n4_peer = reserve_local_udp_port();
     let n4_peer_url = format!("quic://{n4_peer}");
-    let n4_cfg = build_ha_node_config(
-        4,
-        tmp.path().join("node-4"),
-        n4_grpc,
-        n4_peer,
-        Vec::new(),
-        true, // join_as_learner = true
-        pki.node_tls.clone(),
-    );
-    // Notice `MemberAdd` assigns a deterministic ID from `peer_urls` unless added explicitly; wait:
-    // let's check! When a node starts with `node_id` in its local config, its `node_id` must match
-    // the ID added to the cluster so `PromoteMember { id }` matches `self.cfg.node_id`!
-    // Let's check what ID `client.member_add(vec![n4_peer_url], true)` computes, OR start `node-4`
-    // using the exact `member.id` returned by `client.member_add(...)` (which is exact real-world
-    // `etcdctl member add --learner` workflow: run `member add --learner` first to get the assigned
-    // `ETCD_INITIAL_CLUSTER` member ID, then start the new `cho` daemon with that `node_id`!).
-    drop(n4_cfg);
-
     let add_resp = client
         .member_add(vec![n4_peer_url.clone()], true)
         .await

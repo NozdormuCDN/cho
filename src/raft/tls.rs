@@ -8,31 +8,15 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
-use tokio::net::TcpStream;
+use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::raft::types::{RaftError, RaftTlsMaterial};
 
-/// `32 KiB` `TCP_NOTSENT_LOWAT` threshold for TCP peer sockets (legacy helper).
-pub const PEER_TCP_NOTSENT_LOWAT_BYTES: u32 = 32 * 1024;
-
 /// ALPN protocol identifier for `:2380` Raft peer QUIC transport.
-pub const PEER_QUIC_ALPN: &[u8] = b"cho-raft-quic/1";
+pub const PEER_QUIC_ALPN: &[u8] = b"cho-openraft-quic/4";
 
 /// Target OS UDP receive/send buffer size (`8 MiB`) for high-BDP cross-continent QUIC links.
 pub const PEER_UDP_SOCKET_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-
-/// Applies `TCP_NODELAY`, `TCP_NOTSENT_LOWAT = 32 KiB`, and optional `sscp_prob` TCP congestion
-/// control to a TCP `TcpStream`.
-pub fn configure_peer_tcp_socket(stream: &TcpStream, enable_sscp_prob: bool) {
-    let _ = stream.set_nodelay(true);
-    let sock = SockRef::from(stream);
-    let _ = sock.set_tcp_notsent_lowat(PEER_TCP_NOTSENT_LOWAT_BYTES);
-    if enable_sscp_prob {
-        // Gracefully ignore ENOENT on hosts where `bpf_tcp_sscp_prob` is not yet registered.
-        let _ = sock.set_tcp_congestion(b"sscp_prob");
-    }
-}
 
 /// Binds a non-blocking UDP socket on `addr` tuned with `8 MiB` `SO_RCVBUF` / `SO_SNDBUF`
 /// (gracefully clamping if the host kernel caps `rmem_max` / `wmem_max`).

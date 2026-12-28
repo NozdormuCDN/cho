@@ -89,6 +89,7 @@ pub struct ResponseHeader {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyValue {
     /// Raw key bytes.
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     /// Revision at which this key was most recently created.
     pub create_revision: u64,
@@ -97,6 +98,7 @@ pub struct KeyValue {
     /// Modification count of this key since its most recent creation (`1`-indexed).
     pub version: u64,
     /// Raw value bytes.
+    #[serde(with = "serde_bytes")]
     pub value: Vec<u8>,
     /// Attached lease ID (`0` when no lease is attached).
     pub lease: i64,
@@ -133,7 +135,7 @@ pub fn key_in_range(key: &[u8], start: &[u8], range_end: &[u8]) -> bool {
 }
 
 /// `etcdserverpb.RangeRequest`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct RangeRequest {
     /// Start key (or exact key when `range_end` is empty).
     pub key: Vec<u8>,
@@ -149,6 +151,55 @@ pub struct RangeRequest {
     pub keys_only: bool,
     /// If `true`, returns only the matching key `count` without populating `kvs`.
     pub count_only: bool,
+    #[doc = "Ordering and revision filters for the visible key set."]
+    pub options: RangeOptions,
+}
+
+#[doc = "Range ordering, matching the etcd v3 `SortOrder` values."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SortOrder {
+    #[doc = "Use the default order for this target."]
+    #[default]
+    None,
+    #[doc = "Ascending order."]
+    Ascend,
+    #[doc = "Descending order."]
+    Descend,
+}
+
+#[doc = "Visible record attribute used for ordering."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SortTarget {
+    #[doc = "Binary key."]
+    #[default]
+    Key,
+    #[doc = "Key version."]
+    Version,
+    #[doc = "Creation revision."]
+    Create,
+    #[doc = "Last modification revision."]
+    Mod,
+    #[doc = "Plaintext value."]
+    Value,
+}
+
+#[doc = "Range selection, with zero denoting an unbounded revision."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RangeOptions {
+    #[doc = "Sort direction."]
+    pub order: SortOrder,
+    #[doc = "Sort attribute."]
+    pub target: SortTarget,
+    #[doc = "Inclusive modification revision lower bound."]
+    pub min_mod_revision: i64,
+    #[doc = "Inclusive modification revision upper bound."]
+    pub max_mod_revision: i64,
+    #[doc = "Inclusive creation revision lower bound."]
+    pub min_create_revision: i64,
+    #[doc = "Inclusive creation revision upper bound."]
+    pub max_create_revision: i64,
 }
 
 impl RangeRequest {
@@ -191,8 +242,10 @@ pub struct RangeResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutRequest {
     /// Key bytes to write.
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     /// Value bytes to write.
+    #[serde(with = "serde_bytes")]
     pub value: Vec<u8>,
     /// Optional lease ID to attach (`0` = none).
     pub lease: i64,
@@ -229,8 +282,10 @@ pub struct PutResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteRangeRequest {
     /// Start key (or exact key when `range_end` is empty).
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     /// Exclusive upper bound (`[]` = exact key, `[0]` = `>= key`, else `[key, range_end)`).
+    #[serde(with = "serde_bytes")]
     pub range_end: Vec<u8>,
     /// If `true`, returns all deleted [`KeyValue`] records in [`DeleteRangeResponse::prev_kvs`].
     pub prev_kv: bool,
@@ -282,6 +337,8 @@ pub enum CompareTarget {
     Mod,
     /// Compare [`KeyValue::value`] bytes (false when key does not exist, except `NotEqual` only on existing keys per etcd rules).
     Value,
+    #[doc = "Compare the signed lease ID, with zero for an absent attachment."]
+    Lease,
 }
 
 /// Relational operator for [`TxnCompare`].
@@ -302,8 +359,10 @@ pub enum CompareOp {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxnCompare {
     /// Key (or range start when `range_end` is non-empty) to inspect.
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     /// Optional range upper bound (`[]` for single key).
+    #[serde(with = "serde_bytes")]
     pub range_end: Vec<u8>,
     /// Attribute of [`KeyValue`] to compare.
     pub target: CompareTarget,
@@ -312,10 +371,23 @@ pub struct TxnCompare {
     /// Target integer value when `target` is `Version`, `Create`, or `Mod`.
     pub int_value: u64,
     /// Target byte slice when `target` is `Value`.
+    #[serde(with = "serde_bytes")]
     pub byte_value: Vec<u8>,
 }
 
 impl TxnCompare {
+    #[doc = "Compare a key's lease ID against a signed etcd lease identifier."]
+    #[must_use]
+    pub fn lease(key: impl Into<Vec<u8>>, op: CompareOp, id: i64) -> Self {
+        Self {
+            key: key.into(),
+            target: CompareTarget::Lease,
+            op,
+            int_value: id.cast_unsigned(),
+            ..Self::default()
+        }
+    }
+
     /// Compares a key's `version` against `version` (`0` checks non-existence).
     #[must_use]
     pub fn version(key: impl Into<Vec<u8>>, op: CompareOp, version: u64) -> Self {
@@ -455,7 +527,7 @@ pub struct WatchEvent {
 }
 
 /// `etcdserverpb.WatchCreateRequest`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WatchCreateRequest {
     /// Start key (or exact key when `range_end` is empty).
     pub key: Vec<u8>,
@@ -465,10 +537,21 @@ pub struct WatchCreateRequest {
     pub start_revision: u64,
     /// Request periodic progress notifications.
     pub progress_notify: bool,
+    #[doc = "Event kinds excluded from live and historical delivery."]
+    pub filters: WatchFilters,
     /// Populate [`WatchEvent::prev_kv`] on updates and deletes.
     pub prev_kv: bool,
     /// Optional client-requested watch ID (`0` = server auto-assigns).
     pub watch_id: i64,
+}
+
+#[doc = "Server-side etcd watch exclusion filters."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFilters {
+    #[doc = "Suppress put events."]
+    pub no_put: bool,
+    #[doc = "Suppress delete events."]
+    pub no_delete: bool,
 }
 
 /// Bidirectional `etcdserverpb.WatchRequest` union frame.
@@ -670,7 +753,7 @@ pub struct MaintenanceStatus {
     pub header: ResponseHeader,
     /// Engine version string.
     pub version: String,
-    /// Total on-disk storage bytes (WAL + `redb`).
+    /// Total on-disk storage bytes (WAL + the state image).
     pub db_size: i64,
     /// Current known Raft leader member ID (`0` if none).
     pub leader: u64,
@@ -682,7 +765,7 @@ pub struct MaintenanceStatus {
     pub raft_applied_index: u64,
     /// Active diagnostic warnings or errors.
     pub errors: Vec<String>,
-    /// Storage bytes actively in use by `redb`.
+    /// Storage bytes actively in use by the state image.
     pub db_size_in_use: i64,
     /// `true` if this member is currently a Raft Learner.
     pub is_learner: bool,
@@ -696,6 +779,7 @@ pub struct SnapshotChunk {
     /// Remaining bytes after this chunk (`0` on the final chunk).
     pub remaining_bytes: u64,
     /// Raw snapshot slice.
+    #[serde(with = "serde_bytes")]
     pub blob: Vec<u8>,
 }
 
@@ -768,7 +852,7 @@ pub enum ChoFastResponse {
     /// `Status` result.
     Status(MaintenanceStatus),
     /// `Snapshot` image bytes.
-    Snapshot(Vec<u8>),
+    Snapshot(#[serde(with = "serde_bytes")] Vec<u8>),
     /// Streaming `Watch` item.
     WatchItem(WatchStreamItem),
     /// Structured error (including `NotLeader` redirect metadata and `Compacted`).

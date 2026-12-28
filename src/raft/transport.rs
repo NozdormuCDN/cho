@@ -1,19 +1,8 @@
-//! Peer `:2380` native QUIC (`quinn 0.11`) mTLS transport powered by userspace
-//! `windlord::quinn` (`SSCP-PROB`, high-BDP `32 MiB` window, and lock-free
-//! [`ProbTelemetryCollector`]).
-//!
-//! - Unary control RPCs (`Vote`, `ReadQuorumPing`, `ForwardGrpcAsFast`, `InstallSnapshotChunk`,
-//!   empty heartbeat `AppendEntries`) open independent QUIC bidirectional streams for zero
-//!   Head-of-Line blocking.
-//! - Bulk log replication opens a dedicated ordered QUIC bi-stream per peer, allowing up to
-//!   `max_pipeline_inflight` `AppendEntries` batches to fly concurrently.
-
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use bytes::Bytes;
 use parking_lot::Mutex;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
@@ -22,31 +11,20 @@ use quinn::{
 };
 use tokio::sync::watch;
 use url::Url;
-use windlord::prob::{
-    BudgetPacer, PACING_SHIFT, ProbControlCore, ProbEngine, ProbParams, RttSnapshot,
-};
 use windlord::quinn::{
     DEFAULT_H3_MAX_WINDOW_BYTES, H3CongestionAlgo, H3TransportOptions, MAX_H3_MAX_WINDOW_BYTES,
     ProbTelemetryCollector, build_controller_factory_with_telemetry,
 };
 
-use crate::proto::fast_rpc::{
-    DEFAULT_MAX_FAST_FRAME_BYTES, FastFrameDecoder, decode_fast_frame, encode_fast_frame,
-};
+use super::network::serve_peer;
 use crate::raft::node::RaftNode;
 use crate::raft::tls::{
     bind_tuned_peer_udp_socket, build_quic_mtls_client_config, build_quic_mtls_server_config,
 };
-use crate::raft::types::{
-    PeerRpcRequest, PeerRpcResponse, RaftError, RaftTlsMaterial, SnapshotChunkReq,
-};
-
-/// Legacy HTTP/2 `:path` constant kept for compatibility.
-pub const PEER_RPC_PATH: &str = "/cho.raft.v1/Rpc";
+use crate::raft::types::{RaftError, RaftTlsMaterial};
 
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const PEER_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
-const STREAM_READ_BUF_BYTES: usize = 64 * 1024;
 
 fn build_windlord_transport_config(
     max_window_bytes: u64,
@@ -73,6 +51,31 @@ fn build_windlord_transport_config(
     Arc::new(cfg)
 }
 
+#[doc = "Highest observed append acknowledgement on a live QUIC connection, for diagnostics only."]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub struct PeerAck {
+    #[doc = "Leader term of the request."]
+    pub leader_term: u64,
+    #[doc = "One-based local log position echoed by the peer."]
+    pub log_index: u64,
+}
+
+pub(super) struct Peer {
+    url: String,
+    conn: Connection,
+    ack: Mutex<Option<PeerAck>>,
+}
+
+impl Peer {
+    pub(super) fn observe(&self, leader_term: u64, log_index: u64) {
+        let mut ack = self.ack.lock();
+        *ack = (*ack).max(Some(PeerAck {
+            leader_term,
+            log_index,
+        }));
+    }
+}
+
 /// Connection-pooled `:2380` native QUIC mTLS peer client backed by `windlord::quinn`
 /// (`SSCP-PROB`) with lock-free telemetry and per-peer RTT observation.
 pub struct PeerClient {
@@ -81,7 +84,7 @@ pub struct PeerClient {
     max_window_bytes: u64,
     endpoint_v4: Mutex<Option<Endpoint>>,
     endpoint_v6: Mutex<Option<Endpoint>>,
-    conns: Mutex<HashMap<String, Connection>>,
+    conns: Mutex<HashMap<String, Arc<Peer>>>,
 }
 
 impl std::fmt::Debug for PeerClient {
@@ -100,7 +103,7 @@ impl PeerClient {
     /// # Errors
     ///
     /// Returns [`RaftError::Tls`] if the TLS 1.3 QUIC client config cannot be built.
-    pub fn new(tls: &RaftTlsMaterial, _enable_sscp_prob: bool) -> Result<Self, RaftError> {
+    pub fn new(tls: &RaftTlsMaterial) -> Result<Self, RaftError> {
         Self::with_options(
             tls,
             DEFAULT_H3_MAX_WINDOW_BYTES,
@@ -146,18 +149,32 @@ impl PeerClient {
     /// Returns the live QUIC smoothed RTT observed to any active connection matching `peer_urls`.
     #[must_use]
     pub fn observed_rtt(&self, peer_urls: &[String]) -> Option<Duration> {
-        let guard = self.conns.lock();
-        for url in peer_urls {
-            if let Some(conn) = guard.get(url)
-                && conn.close_reason().is_none()
-            {
-                let rtt = conn.rtt();
-                if rtt > Duration::ZERO {
-                    return Some(rtt);
-                }
-            }
+        self.observe_active(peer_urls, |peer| {
+            let rtt = peer.conn.rtt();
+            (!rtt.is_zero()).then_some(rtt)
+        })
+    }
+
+    pub(super) fn observed_ack(&self, peer_urls: &[String]) -> Option<PeerAck> {
+        self.observe_active(peer_urls, |peer| *peer.ack.lock())
+    }
+
+    fn observe_active<T>(&self, urls: &[String], read: impl Fn(&Peer) -> Option<T>) -> Option<T> {
+        let connections = self.conns.lock();
+        urls.iter()
+            .filter_map(|url| connections.get(url))
+            .filter(|peer| peer.conn.close_reason().is_none())
+            .find_map(|peer| read(peer))
+    }
+
+    pub(super) fn evict(&self, peer: &Arc<Peer>) {
+        let mut connections = self.conns.lock();
+        if connections
+            .get(&peer.url)
+            .is_some_and(|current| Arc::ptr_eq(current, peer))
+        {
+            connections.remove(&peer.url);
         }
-        None
     }
 
     /// Evicts cached QUIC connections matching `url`.
@@ -167,9 +184,9 @@ impl PeerClient {
 
     /// Gracefully closes cached client QUIC connections and endpoints.
     pub fn close_all(&self) {
-        let conns: Vec<Connection> = self.conns.lock().drain().map(|(_, c)| c).collect();
-        for conn in conns {
-            conn.close(0u32.into(), b"shutdown");
+        let conns = std::mem::take(&mut *self.conns.lock());
+        for peer in conns.into_values() {
+            peer.conn.close(0u32.into(), b"shutdown");
         }
         if let Some(ep) = self.endpoint_v4.lock().take() {
             ep.close(0u32.into(), b"shutdown");
@@ -190,221 +207,46 @@ impl PeerClient {
         peer_urls: &[String],
         timeout: Duration,
     ) -> Result<(SendStream, RecvStream, String), RaftError> {
-        let mut last_err = String::from("peer has no advertised peer_urls");
-        for url in peer_urls {
-            let attempt = async {
-                let conn = self.get_or_connect(url).await?;
-                conn.open_bi()
-                    .await
-                    .map_err(|e| RaftError::Transport(format!("QUIC open_bi to {url}: {e}")))
-            };
-            match tokio::time::timeout(timeout, attempt).await {
-                Ok(Ok((send, recv))) => return Ok((send, recv, url.clone())),
-                Ok(Err(_)) => {
-                    self.conns.lock().remove(url);
-                    let retry = async {
-                        let conn = self.get_or_connect(url).await?;
-                        conn.open_bi().await.map_err(|e| {
-                            RaftError::Transport(format!("QUIC open_bi retry to {url}: {e}"))
-                        })
-                    };
-                    match tokio::time::timeout(timeout, retry).await {
-                        Ok(Ok((send, recv))) => return Ok((send, recv, url.clone())),
-                        Ok(Err(e2)) => {
-                            self.conns.lock().remove(url);
-                            last_err = e2.to_string();
-                        }
-                        Err(_) => {
-                            self.conns.lock().remove(url);
-                            last_err = format!("QUIC open_bi timeout to {url}");
-                        }
-                    }
-                }
-                Err(_) => {
-                    self.conns.lock().remove(url);
-                    last_err = format!("QUIC open_bi timeout to {url}");
-                }
-            }
-        }
-        Err(RaftError::Transport(last_err))
+        let (send, recv, peer) = self.open_stream(peer_urls, timeout).await?;
+        Ok((send, recv, peer.url.clone()))
     }
 
-    /// Sends a single [`PeerRpcRequest`] on an independent QUIC bidirectional stream to the first
-    /// reachable URL in `peer_urls` within `timeout`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RaftError::Transport`] if all URLs fail or time out.
-    pub async fn send_rpc(
+    pub(super) async fn open_stream(
         &self,
         peer_urls: &[String],
-        req: &PeerRpcRequest,
         timeout: Duration,
-    ) -> Result<PeerRpcResponse, RaftError> {
-        let frame = encode_fast_frame(req, DEFAULT_MAX_FAST_FRAME_BYTES)
-            .map_err(|e| RaftError::Transport(e.to_string()))?;
-
-        let mut last_err = String::from("peer has no advertised peer_urls");
+    ) -> Result<(SendStream, RecvStream, Arc<Peer>), RaftError> {
+        let mut last = RaftError::Transport("peer has no advertised peer_urls".to_owned());
         for url in peer_urls {
-            match tokio::time::timeout(timeout, self.send_frame_once(url, frame.clone())).await {
-                Ok(Ok(resp)) => return Ok(resp),
-                Ok(Err(_)) => {
-                    self.conns.lock().remove(url);
-                    match tokio::time::timeout(timeout, self.send_frame_once(url, frame.clone()))
-                        .await
-                    {
-                        Ok(Ok(resp)) => return Ok(resp),
-                        Ok(Err(e2)) => {
-                            self.conns.lock().remove(url);
-                            last_err = e2.to_string();
-                        }
-                        Err(_) => {
-                            self.conns.lock().remove(url);
-                            last_err = format!("RPC timeout to {url}");
-                        }
+            for _ in 0..2 {
+                let deadline = tokio::time::Instant::now() + timeout;
+                let peer = match tokio::time::timeout_at(deadline, self.get_or_connect(url)).await {
+                    Ok(Ok(peer)) => peer,
+                    Ok(Err(err)) => {
+                        last = err;
+                        continue;
+                    }
+                    Err(_) => {
+                        last = RaftError::Transport(format!("QUIC connection timeout to {url}"));
+                        break;
+                    }
+                };
+                let result = tokio::time::timeout_at(deadline, peer.conn.open_bi()).await;
+                match result {
+                    Ok(Ok((send, recv))) => return Ok((send, recv, peer)),
+                    Ok(Err(error)) => {
+                        last = RaftError::Transport(format!("QUIC open_bi to {url}: {error}"));
+                        self.evict(&peer);
+                    }
+                    Err(_) => {
+                        last = RaftError::Transport(format!("QUIC open_bi timeout to {url}"));
+                        self.evict(&peer);
+                        break;
                     }
                 }
-                Err(_) => {
-                    self.conns.lock().remove(url);
-                    last_err = format!("RPC timeout to {url}");
-                }
             }
         }
-        Err(RaftError::Transport(last_err))
-    }
-
-    /// Streams a serialized `MvccSnapshotData` blob in `chunk_bytes` slices to `peer_urls`,
-    /// pacing inter-chunk intervals via a dedicated `16B` [`BudgetPacer`] + `104B` [`ProbEngine`]
-    /// (`1 µs/tick`) on top of QUIC `SSCP-PROB`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RaftError`] if any chunk fails or is rejected by a higher term.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_snapshot_paced(
-        &self,
-        peer_urls: &[String],
-        term: u64,
-        leader_id: u64,
-        last_included_index: u64,
-        last_included_term: u64,
-        snapshot_blob: &[u8],
-        chunk_bytes: usize,
-    ) -> Result<u64, RaftError> {
-        let step = chunk_bytes.max(4 * 1024);
-        let params = ProbParams::UDP_DEFAULT;
-        let mut engine = ProbEngine::new(params);
-        let mut pacer = BudgetPacer::new(0);
-        let mut now_us32 = 0u32;
-        let mut srtt_us = 0u32;
-        let mut base_us = 0u32;
-        let mut jitter_us = 0u32;
-
-        let total = snapshot_blob.len();
-        let mut offset = 0usize;
-
-        loop {
-            let end = (offset + step).min(total);
-            let done = end >= total;
-            let slice = if offset < end {
-                snapshot_blob[offset..end].to_vec()
-            } else {
-                Vec::new()
-            };
-            let frag_len = u32::try_from(slice.len().max(512)).unwrap_or(u32::MAX);
-
-            let chunk_req = PeerRpcRequest::InstallSnapshotChunk(SnapshotChunkReq {
-                term,
-                leader_id,
-                last_included_index,
-                last_included_term,
-                offset: offset as u64,
-                data: slice,
-                done,
-            });
-
-            let started = Instant::now();
-            let resp = self
-                .send_rpc(peer_urls, &chunk_req, Duration::from_secs(5))
-                .await?;
-            let rtt_us = u32::try_from(started.elapsed().as_micros().max(1)).unwrap_or(u32::MAX);
-            now_us32 = now_us32.wrapping_add(rtt_us);
-            if base_us == 0 || rtt_us < base_us {
-                base_us = rtt_us;
-            }
-            if srtt_us == 0 {
-                srtt_us = rtt_us;
-                jitter_us = rtt_us >> 2;
-            } else {
-                let diff = srtt_us.abs_diff(rtt_us);
-                jitter_us =
-                    u32::try_from((u64::from(jitter_us) * 3 + u64::from(diff)) >> 2).unwrap_or(0);
-                srtt_us =
-                    u32::try_from((u64::from(srtt_us) * 7 + u64::from(rtt_us)) >> 3).unwrap_or(1);
-            }
-
-            let snap = RttSnapshot {
-                now32: now_us32,
-                srtt: srtt_us,
-                rtt_sample: rtt_us,
-                rtt_base: base_us,
-                rtt_jitter: jitter_us,
-                flight: 0,
-            };
-            ProbControlCore::on_rtt(&mut engine, params, now_us32, rtt_us, base_us);
-            ProbControlCore::on_sample(&mut engine, params, snap, frag_len);
-            ProbControlCore::record_outcomes(&mut engine, 1, 0);
-            ProbControlCore::update_pacer_gain(&engine, &mut pacer, now_us32, srtt_us, false, 0);
-            ProbControlCore::on_ack(&mut engine, &mut pacer, params, snap, frag_len);
-
-            let PeerRpcResponse::InstallSnapshotChunk(ack) = resp else {
-                return Err(RaftError::Transport(
-                    "unexpected response variant to InstallSnapshotChunk".to_owned(),
-                ));
-            };
-            if ack.term > term || !ack.accepted {
-                return Ok(ack.term);
-            }
-            if done {
-                return Ok(ack.term);
-            }
-            offset = end;
-
-            let work_q32 =
-                ProbControlCore::pacing_work_q32(&engine, params, 0, engine.cwnd, frag_len);
-            pacer.add_work(work_q32);
-            let interval_q32 =
-                pacer.interval_q32(params.tick_scale, srtt_us, jitter_us, engine.cwnd, frag_len);
-            pacer.sub_work(work_q32);
-            let sleep_us = (interval_q32 >> PACING_SHIFT).min(5_000);
-            if sleep_us > 0 {
-                tokio::time::sleep(Duration::from_micros(sleep_us)).await;
-            }
-        }
-    }
-
-    async fn send_frame_once(
-        &self,
-        base_url: &str,
-        frame: Bytes,
-    ) -> Result<PeerRpcResponse, RaftError> {
-        let conn = self.get_or_connect(base_url).await?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| RaftError::Transport(format!("QUIC open_bi to {base_url}: {e}")))?;
-        send.write_all(&frame)
-            .await
-            .map_err(|e| RaftError::Transport(format!("QUIC write to {base_url}: {e}")))?;
-        send.finish()
-            .map_err(|e| RaftError::Transport(format!("QUIC finish to {base_url}: {e}")))?;
-
-        let body_bytes = recv
-            .read_to_end(DEFAULT_MAX_FAST_FRAME_BYTES + 16)
-            .await
-            .map_err(|e| RaftError::Transport(format!("QUIC read from {base_url}: {e}")))?;
-        decode_fast_frame(&body_bytes, DEFAULT_MAX_FAST_FRAME_BYTES)
-            .map_err(|e| RaftError::Transport(e.to_string()))
+        Err(last)
     }
 
     fn get_or_init_endpoint(&self, is_ipv6: bool) -> Result<Endpoint, RaftError> {
@@ -434,14 +276,18 @@ impl PeerClient {
         Ok(ep)
     }
 
-    async fn get_or_connect(&self, base_url: &str) -> Result<Connection, RaftError> {
+    async fn get_or_connect(&self, base_url: &str) -> Result<Arc<Peer>, RaftError> {
         if let Some(existing) = self.conns.lock().get(base_url).cloned()
-            && existing.close_reason().is_none()
+            && existing.conn.close_reason().is_none()
         {
             return Ok(existing);
         }
 
-        let (addr, server_name) = parse_peer_url(base_url)?;
+        let (server_name, port) = peer_address(base_url)?;
+        let addr = tokio::net::lookup_host((server_name.as_str(), port))
+            .await?
+            .next()
+            .ok_or_else(|| RaftError::Transport(format!("no socket addresses for {base_url}")))?;
         let ep = self.get_or_init_endpoint(addr.is_ipv6())?;
         let connecting = ep
             .connect(addr, &server_name)
@@ -449,13 +295,23 @@ impl PeerClient {
         let conn = connecting
             .await
             .map_err(|e| RaftError::Transport(format!("QUIC mTLS handshake {addr}: {e}")))?;
-        self.conns.lock().insert(base_url.to_owned(), conn.clone());
-        Ok(conn)
+        let mut connections = self.conns.lock();
+        if let Some(current) = connections.get(base_url)
+            && current.conn.close_reason().is_none()
+        {
+            return Ok(current.clone());
+        }
+        let peer = Arc::new(Peer {
+            url: base_url.to_owned(),
+            conn,
+            ack: Mutex::default(),
+        });
+        connections.insert(peer.url.clone(), peer.clone());
+        Ok(peer)
     }
 }
 
-/// Parses a `quic://` or `https://` peer URL into `(SocketAddr, server_name)`.
-fn parse_peer_url(base_url: &str) -> Result<(SocketAddr, String), RaftError> {
+pub(super) fn peer_address(base_url: &str) -> Result<(String, u16), RaftError> {
     let parsed = Url::parse(base_url)
         .map_err(|e| RaftError::Transport(format!("invalid peer URL `{base_url}`: {e}")))?;
     match parsed.scheme() {
@@ -470,20 +326,13 @@ fn parse_peer_url(base_url: &str) -> Result<(SocketAddr, String), RaftError> {
         .host_str()
         .ok_or_else(|| RaftError::Transport(format!("peer URL `{base_url}` missing host")))?;
     let port = parsed.port().unwrap_or(2380);
+    if port == 0 {
+        return Err(RaftError::Transport(
+            "peer port must be positive".to_owned(),
+        ));
+    }
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-    let addr: SocketAddr = if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
-        SocketAddr::new(ip, port)
-    } else {
-        use std::net::ToSocketAddrs as _;
-        (clean_host, port)
-            .to_socket_addrs()
-            .map_err(|e| RaftError::Transport(format!("DNS resolve `{clean_host}:{port}`: {e}")))?
-            .next()
-            .ok_or_else(|| {
-                RaftError::Transport(format!("no socket addresses for `{clean_host}:{port}`"))
-            })?
-    };
-    Ok((addr, clean_host.to_owned()))
+    Ok((clean_host.to_ascii_lowercase(), port))
 }
 
 /// Spawns the `:2380` Raft peer native QUIC mTLS server on an already-bound tuned
@@ -553,7 +402,7 @@ pub fn spawn_peer_server(
                                     };
                                     let node_s = Arc::clone(&node_c);
                                     streams.spawn(async move {
-                                        handle_peer_quic_stream(node_s, send, recv).await;
+                                        let _ = serve_peer(node_s,send,recv).await;
                                     });
                                 }
                             }
@@ -569,51 +418,4 @@ pub fn spawn_peer_server(
         while conns.join_next().await.is_some() {}
     });
     Ok(handle)
-}
-
-/// Reads length-prefixed `CHOF` frames in FIFO order from a peer QUIC bi-stream, dispatches each
-/// [`PeerRpcRequest`] to [`RaftNode::handle_peer_rpc`], and writes back its [`PeerRpcResponse`]
-/// in exact FIFO order. Supports both single-request unary streams and persistent pipelined
-/// `AppendEntries` replication streams.
-async fn handle_peer_quic_stream(node: Arc<RaftNode>, mut send: SendStream, mut recv: RecvStream) {
-    let mut decoder = FastFrameDecoder::new(DEFAULT_MAX_FAST_FRAME_BYTES);
-    let mut buf = vec![0u8; STREAM_READ_BUF_BYTES];
-
-    loop {
-        match recv.read(&mut buf).await {
-            Ok(Some(n)) => {
-                decoder.push_chunk(&buf[..n]);
-                loop {
-                    match decoder.next_frame::<PeerRpcRequest>() {
-                        Ok(Some(rpc_req)) => {
-                            let rpc_resp = node.handle_peer_rpc(rpc_req).await;
-                            let Ok(frame) =
-                                encode_fast_frame(&rpc_resp, DEFAULT_MAX_FAST_FRAME_BYTES)
-                            else {
-                                let _ = send.reset(1u32.into());
-                                return;
-                            };
-                            if send.write_all(&frame).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(_) => {
-                            let _ = send.reset(2u32.into());
-                            return;
-                        }
-                    }
-                }
-            }
-            Ok(None) => {
-                // Clean peer EOF: drain any trailing buffered frames (none expected on well-formed streams).
-                let _ = send.finish();
-                return;
-            }
-            Err(_) => {
-                let _ = send.reset(3u32.into());
-                return;
-            }
-        }
-    }
 }

@@ -1,11 +1,11 @@
 [package]
 name = "cho"
-description = "Standalone pure-Rust etcd v3-compatible distributed consensus store powered by windlord QUIC WAN replication, three-tier storage (RegionWal + S3-FIFO + redb MVCC), and AES-256-GCM."
+description = "Standalone pure-Rust etcd v3-compatible distributed consensus store with OpenRaft, Windlord QUIC replication, MVCC and AES-256-GCM."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license-file = "LICENSE"
-repository = "https://github.com/NozdormuCDN/cho"
+repository.workspace = true
 readme = "README.md"
 keywords = ["etcd", "raft", "mvcc", "consensus", "quic"]
 categories = ["database-implementations", "network-programming"]
@@ -28,6 +28,7 @@ proto = [
     "dep:http",
     "dep:postcard",
     "dep:serde",
+    "dep:serde_bytes",
     "dep:thiserror",
     "dep:tokio",
 ]
@@ -45,11 +46,12 @@ client = [
 ]
 storage = [
     "proto",
+    "dep:openraft",
     "dep:aws-lc-rs",
     "dep:crc32fast",
     "dep:dredge",
     "dep:parking_lot",
-    "dep:redb",
+    "dep:vart",
     "dep:secrecy",
     "dep:tracing",
     "dep:windlord",
@@ -57,6 +59,7 @@ storage = [
 ]
 raft = [
     "storage",
+    "openraft/tokio-rt",
     "dep:futures-util",
     "dep:quinn",
     "dep:quinn-proto",
@@ -96,15 +99,17 @@ http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
+openraft = { version = "=0.10.2", default-features = false, features = ["serde"], optional = true }
 parking_lot = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
 quinn-proto = { workspace = true, optional = true }
-redb = { workspace = true, optional = true }
+vart = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
+serde_bytes = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
@@ -165,6 +170,7 @@ dredge = { package = "dredge-ng", version = "0.11.0", default-features = false }
 postcard = { version = "1.1", features = ["use-std"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_bytes = "0.11.19"
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 toml = "1.2"
@@ -188,7 +194,7 @@ hyper = { version = "1.13", default-features = false, features = ["client", "htt
 hyper-util = { version = "0.1.21", default-features = false, features = ["http1", "http2", "server", "server-auto", "server-graceful", "tokio"] }
 mimalloc = "0.1.52"
 parking_lot = "0.12"
-redb = "4.4"
+vart = "=0.11.0"
 socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3.27"
 tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time", "fs"] }

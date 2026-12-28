@@ -457,6 +457,13 @@ async fn etcd_v3_mtls_rejection_kv_cas_lease_expiration_and_maintenance() {
 
     // 5. Maintenance/Snapshot streaming download & reassembly
     {
+        let head: PutResponse = grpc_unary_call(
+            &mut h2,
+            EtcdGrpcMethod::KvPut,
+            &PutRequest::new(b"/snapshot".to_vec(), vec![7; 90_000]),
+        )
+        .await
+        .unwrap();
         let req = Request::builder()
             .method(Method::POST)
             .uri(EtcdGrpcMethod::MaintenanceSnapshot.path())
@@ -469,17 +476,18 @@ async fn etcd_v3_mtls_rejection_kv_cas_lease_expiration_and_maintenance() {
         let mut dec = GrpcFrameDecoder::new(DEFAULT_MAX_GRPC_FRAME_BYTES);
         dec.push_chunk(&raw);
         let mut snap_blob = Vec::new();
-        let mut saw_zero_rem = false;
+        let mut expected_len = None;
         while let Some(chunk) = dec.next_message::<SnapshotChunk>().unwrap() {
+            assert_eq!(chunk.header.revision, head.header.revision);
+            assert!((1..=32 * 1024).contains(&chunk.blob.len()));
             snap_blob.extend_from_slice(&chunk.blob);
-            if chunk.remaining_bytes == 0 {
-                saw_zero_rem = true;
-            }
+            let total = snap_blob.len() as u64 + chunk.remaining_bytes;
+            assert_eq!(*expected_len.get_or_insert(total), total);
         }
-        assert!(saw_zero_rem && !snap_blob.is_empty());
+        assert_eq!(expected_len, Some(snap_blob.len() as u64));
         let decoded_snap: cho::storage::MvccSnapshotData =
             postcard::from_bytes(&snap_blob).unwrap();
-        assert!(decoded_snap.current_revision >= 9);
+        assert_eq!(decoded_snap.current_revision, head.header.revision);
     }
 
     // 6. Compact & verify gRPC OutOfRange (status 11) on compacted revision
@@ -526,7 +534,6 @@ async fn etcd_v3_grpc_watch_bidirectional_lag_recovery_and_compacted_cancel() {
     );
     cfg.grpc_listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
     cfg.peer_listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
-    // Intentionally tiny 4-slot broadcast capacity to force `RecvError::Lagged` disk catch-up!
     cfg.watch_broadcast_capacity = 4;
 
     let node = ChoNodeHandle::start_node(cfg).await.unwrap();
@@ -575,6 +582,7 @@ async fn etcd_v3_grpc_watch_bidirectional_lag_recovery_and_compacted_cancel() {
             range_end: prefix_range_end(b"/lag/"),
             start_revision: 0,
             progress_notify: true,
+            filters: cho::proto::WatchFilters::default(),
             prev_kv: true,
             watch_id: 101,
         },
@@ -638,6 +646,58 @@ async fn etcd_v3_grpc_watch_bidirectional_lag_recovery_and_compacted_cancel() {
     assert_eq!(canceled.watch_id, 101);
     assert!(canceled.canceled);
 
+    let replay = |watch_id, key: &[u8]| {
+        WatchRequest::Create(WatchCreateRequest {
+            key: key.to_vec(),
+            range_end: prefix_range_end(key),
+            start_revision: 2,
+            watch_id,
+            ..WatchCreateRequest::default()
+        })
+    };
+    let mut frame = Vec::new();
+    for message in [
+        replay(401, b"/lag/"),
+        replay(402, b"/other/"),
+        WatchRequest::Progress,
+    ] {
+        frame.extend_from_slice(&encode_grpc_message(&message));
+    }
+    w_tx.send(Ok(Frame::data(frame.into()))).await.unwrap();
+    let mut created = Vec::new();
+    let mut revisions = Vec::new();
+    loop {
+        let item = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_next_watch_item(&mut body, &mut dec),
+        )
+        .await
+        .unwrap();
+        if item.watch_id == -1 {
+            assert_eq!(item.header.revision, 26);
+            assert_eq!(item.events, []);
+            break;
+        }
+        if item.created {
+            created.push(item.watch_id);
+        } else {
+            assert_eq!(item.watch_id, 401);
+            revisions.extend(item.events.iter().map(|event| event.kv.mod_revision));
+        }
+    }
+    assert_eq!(created, [401, 402]);
+    assert_eq!(revisions, expected);
+
+    for watch_id in [401, 402] {
+        let cancel = WatchRequest::Cancel { watch_id };
+        w_tx.send(Ok(Frame::data(encode_grpc_message(&cancel))))
+            .await
+            .unwrap();
+        let response = read_next_watch_item(&mut body, &mut dec).await;
+        assert!(response.canceled);
+        assert_eq!(response.watch_id, watch_id);
+    }
+
     // Compact up to revision 20, then subscribe a watcher at start_revision = 5 -> MUST emit
     // canceled WatchResponse with `compact_revision == 20`!
     let _: CompactResponse = grpc_unary_call(
@@ -657,6 +717,7 @@ async fn etcd_v3_grpc_watch_bidirectional_lag_recovery_and_compacted_cancel() {
             range_end: prefix_range_end(b"/lag/"),
             start_revision: 5,
             progress_notify: false,
+            filters: cho::proto::WatchFilters::default(),
             prev_kv: false,
             watch_id: 202,
         },

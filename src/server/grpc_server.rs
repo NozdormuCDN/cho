@@ -2,8 +2,8 @@
 //! length-prefixed Protobuf frames and HTTP/2 trailers) and `cho` native `postcard` fast-path RPCs
 //! (`/cho.v1.Fast/{Call,Watch}`), strictly enforcing client certificates via `WebPkiClientVerifier`.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -21,54 +21,48 @@ use crate::proto::{
     ChoFastRequest, ChoFastResponse, CompactRequest, DeleteRangeRequest, LeaseGrantRequest,
     LeaseKeepAliveRequest, LeaseRevokeRequest, LeaseTimeToLiveRequest, MemberAddRequest,
     MemberListRequest, MemberPromoteRequest, MemberRemoveRequest, PutRequest, RangeRequest,
-    SnapshotChunk, TxnRequest, WatchRequest, WatchStreamItem,
+    SnapshotChunk, TxnRequest, WatchRequest,
 };
 use crate::raft::{RaftNode, RaftTlsMaterial, build_mtls_server_config};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
-use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use parking_lot::Mutex;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::server::config::ChoError;
 
-/// Streaming HTTP/2 response body yielding both `DATA` frames and gRPC `HEADERS` trailers.
-pub(crate) struct FrameChannelBody {
-    rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
+enum ResponseBody {
+    Fixed(Option<Bytes>, Option<HeaderMap>),
+    Stream(mpsc::Receiver<Result<Frame<Bytes>, Infallible>>),
 }
 
-impl FrameChannelBody {
-    fn new(rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>) -> Self {
-        Self { rx }
-    }
-
-    fn single_bytes(payload: Bytes) -> Self {
-        let (tx, rx) = mpsc::channel(1);
-        let _ = tx.try_send(Ok(Frame::data(payload)));
-        Self { rx }
-    }
-
-    fn empty() -> Self {
-        let (_tx, rx) = mpsc::channel(1);
-        Self { rx }
-    }
-}
-
-impl Body for FrameChannelBody {
+impl Body for ResponseBody {
     type Data = Bytes;
     type Error = Infallible;
 
+    fn is_end_stream(&self) -> bool {
+        matches!(self, Self::Fixed(None, None))
+    }
+
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        self.rx.poll_recv(cx)
+        match self.get_mut() {
+            Self::Fixed(data, trailers) => Poll::Ready(
+                data.take()
+                    .map(Frame::data)
+                    .or_else(|| trailers.take().map(Frame::trailers))
+                    .map(Ok),
+            ),
+            Self::Stream(rx) => rx.poll_recv(cx),
+        }
     }
 }
 
@@ -135,14 +129,14 @@ async fn route_client_h2_request(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
     shutdown_rx: watch::Receiver<bool>,
-) -> Result<Response<FrameChannelBody>, Infallible> {
+) -> Result<Response<ResponseBody>, Infallible> {
     if req.method() != Method::POST {
-        let mut resp = Response::new(FrameChannelBody::empty());
+        let mut resp = Response::new(ResponseBody::Fixed(None, None));
         *resp.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
         return Ok(resp);
     }
 
-    let path = req.uri().path().to_owned();
+    let path = req.uri().path();
     if path == FAST_RPC_CALL_PATH {
         return Ok(handle_fast_call(raft, req).await);
     }
@@ -150,7 +144,7 @@ async fn route_client_h2_request(
         return Ok(handle_fast_watch(raft, req).await);
     }
 
-    let Some(method) = EtcdGrpcMethod::from_path(&path) else {
+    let Some(method) = EtcdGrpcMethod::from_path(path) else {
         return Ok(grpc_error_response(
             GrpcStatus::Unimplemented,
             &format!("unknown gRPC method {path}"),
@@ -165,19 +159,16 @@ async fn route_client_h2_request(
     })
 }
 
-async fn handle_fast_call(
-    raft: Arc<RaftNode>,
-    req: Request<Incoming>,
-) -> Response<FrameChannelBody> {
+async fn handle_fast_call(raft: Arc<RaftNode>, req: Request<Incoming>) -> Response<ResponseBody> {
     let Ok(collected) = req.into_body().collect().await else {
-        let mut bad = Response::new(FrameChannelBody::empty());
+        let mut bad = Response::new(ResponseBody::Fixed(None, None));
         *bad.status_mut() = StatusCode::BAD_REQUEST;
         return bad;
     };
     let raw = collected.to_bytes();
     let Ok(fast_req) = decode_fast_frame::<ChoFastRequest>(&raw, DEFAULT_MAX_FAST_FRAME_BYTES)
     else {
-        let mut bad = Response::new(FrameChannelBody::empty());
+        let mut bad = Response::new(ResponseBody::Fixed(None, None));
         *bad.status_mut() = StatusCode::BAD_REQUEST;
         return bad;
     };
@@ -185,25 +176,22 @@ async fn handle_fast_call(
     // `forward_if_follower = false` so `ChoClient` receives `NotLeader` redirect URLs directly!
     let fast_resp = raft.execute_fast(fast_req, false).await;
     if let Ok(frame) = encode_fast_frame(&fast_resp, DEFAULT_MAX_FAST_FRAME_BYTES) {
-        let mut ok = Response::new(FrameChannelBody::single_bytes(frame));
+        let mut ok = Response::new(ResponseBody::Fixed(Some(frame), None));
         ok.headers_mut().insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/x-cho-postcard"),
         );
         ok
     } else {
-        let mut err = Response::new(FrameChannelBody::empty());
+        let mut err = Response::new(ResponseBody::Fixed(None, None));
         *err.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
         err
     }
 }
 
-async fn handle_fast_watch(
-    raft: Arc<RaftNode>,
-    req: Request<Incoming>,
-) -> Response<FrameChannelBody> {
+async fn handle_fast_watch(raft: Arc<RaftNode>, req: Request<Incoming>) -> Response<ResponseBody> {
     let Ok(collected) = req.into_body().collect().await else {
-        let mut bad = Response::new(FrameChannelBody::empty());
+        let mut bad = Response::new(ResponseBody::Fixed(None, None));
         *bad.status_mut() = StatusCode::BAD_REQUEST;
         return bad;
     };
@@ -211,13 +199,13 @@ async fn handle_fast_watch(
     let Ok(ChoFastRequest::Watch(create)) =
         decode_fast_frame::<ChoFastRequest>(&raw, DEFAULT_MAX_FAST_FRAME_BYTES)
     else {
-        let mut bad = Response::new(FrameChannelBody::empty());
+        let mut bad = Response::new(ResponseBody::Fixed(None, None));
         *bad.status_mut() = StatusCode::BAD_REQUEST;
         return bad;
     };
 
     let mut sub = raft.subscribe_watch_live(create);
-    let (tx, rx) = mpsc::channel(128);
+    let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -242,7 +230,7 @@ async fn handle_fast_watch(
         }
     });
 
-    let mut resp = Response::new(FrameChannelBody::new(rx));
+    let mut resp = Response::new(ResponseBody::Stream(rx));
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/x-cho-postcard"),
@@ -255,7 +243,7 @@ async fn handle_grpc_unary(
     raft: Arc<RaftNode>,
     method: EtcdGrpcMethod,
     req: Request<Incoming>,
-) -> Response<FrameChannelBody> {
+) -> Response<ResponseBody> {
     let Ok(collected) = req.into_body().collect().await else {
         return grpc_error_response(GrpcStatus::InvalidArgument, "failed reading gRPC body");
     };
@@ -386,10 +374,48 @@ async fn handle_grpc_unary(
     }
 }
 
+const SNAPSHOT_CHUNK_BYTES: usize = 32 * 1024;
+
+struct SnapshotWriter<'a> {
+    tx: &'a mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
+    chunk: SnapshotChunk,
+}
+
+impl Write for SnapshotWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min(SNAPSHOT_CHUNK_BYTES - self.chunk.blob.len());
+        self.chunk.blob.extend_from_slice(&buf[..n]);
+        if self.chunk.blob.len() == SNAPSHOT_CHUNK_BYTES {
+            self.flush()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.chunk.blob.is_empty() {
+            return Ok(());
+        }
+        self.chunk.remaining_bytes = self
+            .chunk
+            .remaining_bytes
+            .checked_sub(self.chunk.blob.len() as u64)
+            .ok_or_else(|| io::Error::other("snapshot size mismatch"))?;
+        let frame = Frame::data(encode_grpc_message(&self.chunk));
+        tokio::runtime::Handle::current()
+            .block_on(
+                self.tx
+                    .send_timeout(Ok(frame), std::time::Duration::from_secs(30)),
+            )
+            .map_err(io::Error::other)?;
+        self.chunk.blob.clear();
+        Ok(())
+    }
+}
+
 async fn handle_grpc_snapshot_stream(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
-) -> Response<FrameChannelBody> {
+) -> Response<ResponseBody> {
     let Ok(collected) = req.into_body().collect().await else {
         return grpc_error_response(
             GrpcStatus::InvalidArgument,
@@ -403,61 +429,49 @@ async fn handle_grpc_snapshot_stream(
         return grpc_error_response(GrpcStatus::InvalidArgument, &e.to_string());
     }
 
-    let blob = match raft.export_snapshot_bytes() {
-        Ok(b) => b,
-        Err(e) => {
-            let (st, msg) = map_wire_error_to_grpc(&e);
-            return grpc_error_response(st, &msg);
-        }
-    };
-
-    let header = raft.mvcc().make_header(
-        raft.node_id(),
-        raft.current_term(),
-        raft.mvcc().current_revision(),
-    );
-    let (tx, rx) = mpsc::channel(32);
-
+    let (tx, rx) = mpsc::channel(2);
     tokio::spawn(async move {
-        let chunk_sz = 32 * 1024;
-        let total = blob.len();
-        let mut offset = 0usize;
-        loop {
-            let end = (offset + chunk_sz).min(total);
-            let rem = (total - end) as u64;
-            let chunk = SnapshotChunk {
-                header,
-                remaining_bytes: rem,
-                blob: blob[offset..end].to_vec(),
+        let sender = tx.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let view = raft.mvcc().snapshot_view()?;
+            let header =
+                raft.mvcc()
+                    .make_header(raft.node_id(), raft.current_term(), view.current_revision);
+            let writer = SnapshotWriter {
+                tx: &sender,
+                chunk: SnapshotChunk {
+                    header,
+                    remaining_bytes: postcard::experimental::serialized_size(&view)? as u64,
+                    blob: Vec::with_capacity(SNAPSHOT_CHUNK_BYTES),
+                },
             };
-            if tx
-                .send(Ok(Frame::data(encode_grpc_message(&chunk))))
-                .await
-                .is_err()
-            {
-                return;
+            let writer = postcard::to_io(&view, writer)?;
+            if writer.chunk.remaining_bytes != 0 {
+                return Err(crate::storage::StorageError::Integrity(
+                    "truncated snapshot".to_owned(),
+                ));
             }
-            if end >= total {
-                break;
+            Ok(())
+        })
+        .await;
+        let trailers = match result {
+            Ok(Ok(())) => build_grpc_trailers(GrpcStatus::Ok, None),
+            Ok(Err(e)) => {
+                let (status, msg) = map_wire_error_to_grpc(&e.to_wire_error());
+                build_grpc_trailers(status, Some(&msg))
             }
-            offset = end;
-        }
-        let _ = tx
-            .send(Ok(Frame::trailers(build_grpc_trailers(
-                GrpcStatus::Ok,
-                None,
-            ))))
-            .await;
+            Err(e) => build_grpc_trailers(GrpcStatus::Internal, Some(&e.to_string())),
+        };
+        let _ = tx.send(Ok(Frame::trailers(trailers))).await;
     });
-
-    grpc_streaming_response(rx)
+    grpc_response(ResponseBody::Stream(rx))
 }
 
 fn handle_grpc_keepalive_stream(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Response<FrameChannelBody> {
+) -> Response<ResponseBody> {
     let mut body = req.into_body();
     let (tx, rx) = mpsc::channel(64);
 
@@ -524,167 +538,71 @@ fn handle_grpc_keepalive_stream(
             .await;
     });
 
-    grpc_streaming_response(rx)
+    grpc_response(ResponseBody::Stream(rx))
 }
 
-#[allow(clippy::too_many_lines)]
 fn handle_grpc_watch_stream(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Response<FrameChannelBody> {
-    let mut body = req.into_body();
-    let (tx, rx) = mpsc::channel(256);
-
+) -> Response<ResponseBody> {
+    let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
-        let mut dec = GrpcFrameDecoder::new(DEFAULT_MAX_GRPC_FRAME_BYTES);
-        let cancels: Arc<Mutex<HashMap<i64, oneshot::Sender<()>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
-        loop {
-            let next_f = tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                f = body.frame() => f,
-            };
-            let Some(Ok(frame)) = next_f else {
-                break;
-            };
-            if let Ok(data) = frame.into_data() {
-                dec.push_chunk(&data);
+        let decoder = GrpcFrameDecoder::new(DEFAULT_MAX_GRPC_FRAME_BYTES);
+        let requests = futures_util::stream::try_unfold(
+            (req.into_body(), decoder),
+            |(mut body, mut decoder)| async move {
                 loop {
-                    let parsed = match dec.next_message::<WatchRequest>() {
-                        Ok(Some(m)) => m,
-                        Ok(None) => break,
-                        Err(e) => {
-                            let _ = tx
-                                .send(Ok(Frame::trailers(build_grpc_trailers(
-                                    GrpcStatus::InvalidArgument,
-                                    Some(&e.to_string()),
-                                ))))
-                                .await;
-                            return;
-                        }
+                    if let Some(request) = decoder.next_message::<WatchRequest>()? {
+                        return Ok::<_, crate::proto::grpc::GrpcError>(Some((
+                            request,
+                            (body, decoder),
+                        )));
+                    }
+                    let Some(Ok(frame)) = body.frame().await else {
+                        return Ok(None);
                     };
-
-                    match parsed {
-                        WatchRequest::Create(create) => {
-                            let mut sub = raft.subscribe_watch_live(create);
-                            let wid = sub.watch_id;
-                            let (cancel_tx, mut cancel_rx) = oneshot::channel();
-                            cancels.lock().insert(wid, cancel_tx);
-
-                            let tx_sub = tx.clone();
-                            let cancels_sub = Arc::clone(&cancels);
-                            tokio::spawn(async move {
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        () = tx_sub.closed() => break,
-                                        _ = &mut cancel_rx => break,
-                                        maybe_item = sub.rx.recv() => {
-                                            let Some(item) = maybe_item else {
-                                                break;
-                                            };
-                                            let is_canceled = item.canceled;
-                                            if tx_sub
-                                                .send(Ok(Frame::data(encode_grpc_message(&item))))
-                                                .await
-                                                .is_err()
-                                                || is_canceled
-                                            {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                cancels_sub.lock().remove(&wid);
-                            });
-                        }
-                        WatchRequest::Cancel { watch_id } => {
-                            if let Some(cancel_tx) = cancels.lock().remove(&watch_id) {
-                                let _ = cancel_tx.send(());
-                            }
-                            let hdr = raft.mvcc().make_header(
-                                raft.node_id(),
-                                raft.current_term(),
-                                raft.mvcc().current_revision(),
-                            );
-                            let canceled_item = WatchStreamItem {
-                                header: hdr,
-                                watch_id,
-                                created: false,
-                                canceled: true,
-                                compact_revision: 0,
-                                cancel_reason: String::new(),
-                                events: Vec::new(),
-                            };
-                            if tx
-                                .send(Ok(Frame::data(encode_grpc_message(&canceled_item))))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        WatchRequest::Progress => {
-                            let hdr = raft.mvcc().make_header(
-                                raft.node_id(),
-                                raft.current_term(),
-                                raft.mvcc().current_revision(),
-                            );
-                            let prog = WatchStreamItem {
-                                header: hdr,
-                                watch_id: -1,
-                                created: false,
-                                canceled: false,
-                                compact_revision: 0,
-                                cancel_reason: String::new(),
-                                events: Vec::new(),
-                            };
-                            if tx
-                                .send(Ok(Frame::data(encode_grpc_message(&prog))))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
+                    if let Ok(data) = frame.into_data() {
+                        decoder.push_chunk(&data);
                     }
                 }
-            }
-        }
-
-        // Client closed write half: cancel remaining watchers and emit clean OK trailers.
-        let drained: Vec<_> = cancels.lock().drain().map(|(_, c)| c).collect();
-        for c in drained {
-            let _ = c.send(());
-        }
-        let _ = tx
-            .send(Ok(Frame::trailers(build_grpc_trailers(
-                GrpcStatus::Ok,
-                None,
-            ))))
-            .await;
+            },
+        );
+        let output = &tx;
+        let serve = raft.watch_hub().serve(
+            raft.node_id(),
+            || raft.current_term(),
+            requests,
+            |item| async move {
+                output
+                    .send(Ok(Frame::data(encode_grpc_message(&item))))
+                    .await
+                    .is_ok()
+            },
+        );
+        let trailers = tokio::select! {
+            () = tx.closed() => return,
+            _ = shutdown_rx.changed() => return,
+            result = serve => match result {
+                Ok(()) => build_grpc_trailers(GrpcStatus::Ok, None),
+                Err(error) => build_grpc_trailers(GrpcStatus::InvalidArgument, Some(&error.to_string())),
+            },
+        };
+        let _ = tx.send(Ok(Frame::trailers(trailers))).await;
     });
-
-    grpc_streaming_response(rx)
+    grpc_response(ResponseBody::Stream(rx))
 }
 
-fn grpc_ok_unary_response<M: ProtoMessage>(msg: &M) -> Response<FrameChannelBody> {
-    let (tx, rx) = mpsc::channel(2);
-    let _ = tx.try_send(Ok(Frame::data(encode_grpc_message(msg))));
-    let _ = tx.try_send(Ok(Frame::trailers(build_grpc_trailers(
-        GrpcStatus::Ok,
-        None,
-    ))));
-    grpc_streaming_response(rx)
+fn grpc_ok_unary_response<M: ProtoMessage>(msg: &M) -> Response<ResponseBody> {
+    grpc_response(ResponseBody::Fixed(
+        Some(encode_grpc_message(msg)),
+        Some(build_grpc_trailers(GrpcStatus::Ok, None)),
+    ))
 }
 
-fn grpc_error_response(status: GrpcStatus, message: &str) -> Response<FrameChannelBody> {
-    let (tx, rx) = mpsc::channel(1);
+fn grpc_error_response(status: GrpcStatus, message: &str) -> Response<ResponseBody> {
     let trailers = build_grpc_trailers(status, Some(message));
-    let _ = tx.try_send(Ok(Frame::trailers(trailers.clone())));
-    let mut resp = grpc_streaming_response(rx);
+    let mut resp = grpc_response(ResponseBody::Fixed(None, Some(trailers.clone())));
     // Populate trailers-only fallback headers as well so both trailers-only and trailer-frame
     // HTTP/2 gRPC clients decode the error cleanly.
     for (k, v) in &trailers {
@@ -693,11 +611,34 @@ fn grpc_error_response(status: GrpcStatus, message: &str) -> Response<FrameChann
     resp
 }
 
-fn grpc_streaming_response(
-    rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
-) -> Response<FrameChannelBody> {
-    let mut resp = Response::new(FrameChannelBody::new(rx));
+fn grpc_response(body: ResponseBody) -> Response<ResponseBody> {
+    let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(GRPC_CONTENT_TYPE));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unary_bodies_finish_after_the_last_data_or_trailers() {
+        let mut response = grpc_ok_unary_response(&EmptyProtoRequest).into_body();
+        assert!(response.frame().await.unwrap().unwrap().is_data());
+        assert!(!response.is_end_stream());
+        let trailers = response
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(trailers["grpc-status"], "0");
+        assert!(response.is_end_stream());
+        assert!(response.frame().await.is_none());
+        let mut error = grpc_error_response(GrpcStatus::InvalidArgument, "invalid").into_body();
+        assert!(error.frame().await.unwrap().unwrap().is_trailers());
+        assert!(error.is_end_stream());
+    }
 }

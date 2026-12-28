@@ -1,32 +1,19 @@
-//! Three-tier storage engine and `windlord-prob` congestion controller for `cho`:
-//! - **Tier 0 ([`wal::RegionWal`])**: Pre-allocated sequential segment files (`28B` magic +
-//!   `crc32fast` headers), group-commit `FileExt::write_at` + `sync_data()`, lock-free
-//!   `FileExt::read_at`, whole-segment `unlink` snapshot pruning, and crash-tail recovery.
-//! - **Tier 1 ([`cache::ShardedS3Fifo`] + [`cache::RangeSingleflight`])**: Scan-resistant
-//!   `10% Small / 90% Main + Ghost` compact-slot plaintext arena with explicit `zeroize` on
-//!   eviction and Singleflight range-read coalescing.
-//! - **Tier 2 ([`mvcc::RedbMvccEngine`])**: Composite `(key, !rev_be)` multi-version B-Tree with
-//!   O(log N) historical snapshot pagination, `REV_INDEX` watch catch-up & incremental
-//!   `Compact(rev)`, `aws-lc-rs` `AES-256-GCM` envelope encryption (`AAD = key || mod_rev.to_le_bytes()`),
-//!   and amortized batch commits.
-//! - **Congestion Control ([`congestion::ChoCongestionController`])**: `windlord-prob`
-//!   (`104B ProbEngine` + `16B BudgetPacer`) calibrated at `tick_scale = 10` (`100 ns/tick`).
-
 pub mod cache;
 pub mod congestion;
 pub mod error;
+#[doc = "Versioned radix indexes, event retention and immutable recovery images."]
 pub mod mvcc;
 pub mod wal;
 
 pub use cache::{RangeFlightKey, RangeSingleflight, S3FifoStats, ShardedS3Fifo};
 pub use congestion::{
     CHO_NVME_PROB_PARAMS, CHO_TICK_SCALE, ChoCongestionController, CongestionTelemetry, Q_HIGH_U16,
-    Q_LOW_U16, WRITE_BACKPRESSURE_CONG_Q, WriteAdmissionPermit, compute_group_commit_delay,
+    Q_LOW_U16, WRITE_BACKPRESSURE_CONG_Q, WriteAdmissionPermit,
 };
 pub use error::StorageError;
 pub use mvcc::{
-    CommittedWatchBatch, EncryptMode, MvccConfig, MvccSnapshotData, RedbMvccEngine,
-    SnapshotKeyVersion, StoredLease, ValueCipher, decode_composite_key, encode_composite_key,
+    CommittedWatchBatch, EncryptMode, MvccConfig, MvccEngine, MvccSnapshotData, SnapshotKeyVersion,
+    StoredLease, ValueCipher, decode_composite_key, encode_composite_key,
 };
 pub use wal::{
     DEFAULT_WAL_SEGMENT_BYTES, RegionWal, WAL_HEADER_LEN, WAL_MAGIC, WalHardState, WalLogEntry,
@@ -65,9 +52,9 @@ mod tests {
                         payload: vec![u8::try_from(i).unwrap(); 512],
                     }],
                     Some(WalHardState {
-                        term: 2,
-                        voted_for: Some(1),
-                        commit_index: i,
+                        vote: Some(openraft::Vote::new_committed(2, 1)),
+                        committed: Some(wal::LogId::new_term_index(2, i - 1)),
+                        purged: None,
                     }),
                 )
                 .unwrap();
@@ -76,7 +63,9 @@ mod tests {
             assert!(wal.segment_count() >= 2);
 
             // Whole-segment unlink after snapshot at index 18.
-            let unlinked = wal.purge_segments_up_to(18).unwrap();
+            let unlinked = wal
+                .purge_through(wal::LogId::new_term_index(2, 17))
+                .unwrap();
             assert!(unlinked >= 1);
             assert!(wal.read_entry(5).unwrap().is_none());
             assert_eq!(wal.read_entry(25).unwrap().unwrap().index, 25);
@@ -95,7 +84,6 @@ mod tests {
                 .write(true)
                 .open(last_seg)
                 .unwrap();
-            // Find the zero-filled tail offset and write a torn CHOW header + corrupt CRC.
             let len = f.metadata().unwrap().len();
             let mut buf = vec![0u8; usize::try_from(len).unwrap()];
             f.read_at(&mut buf, 0).unwrap();
@@ -126,7 +114,8 @@ mod tests {
         // Reopen WAL: must recover entries 19..=30 cleanly, discard torn entry 31, and allow new writes!
         let wal2 = RegionWal::open(&wal_dir, 8 * 1024, Arc::clone(&cong)).unwrap();
         assert_eq!(wal2.last_index_and_term(), (30, 2));
-        assert_eq!(wal2.hard_state().commit_index, 30);
+        assert_eq!(wal2.hard_state().commit_index(), 30);
+        assert_eq!(wal2.compacted_floor(), (18, 2));
         assert!(wal2.read_entry(31).unwrap().is_none());
 
         wal2.append_and_sync(
@@ -142,6 +131,112 @@ mod tests {
             wal2.read_entry(31).unwrap().unwrap().payload,
             b"clean-after-crash"
         );
+    }
+
+    #[test]
+    fn cache_admission_invalidates_only_superseded_versions() {
+        let cache = ShardedS3Fifo::new(1, 512, 10);
+        let mut kv = KeyValue {
+            key: vec![1],
+            mod_revision: 3,
+            value: vec![7; 510],
+            ..KeyValue::default()
+        };
+        cache.put(&kv);
+        assert_eq!(cache.stats().bytes_used, 511);
+        kv.value.push(9);
+        cache.put(&kv);
+        assert_eq!(cache.get(&kv.key), Some(kv.clone()));
+        let mut large = kv.clone();
+        large.value.push(8);
+        large.mod_revision = 2;
+        cache.put(&large);
+        assert_eq!(cache.get(&kv.key), Some(kv));
+        large.mod_revision = 4;
+        cache.put(&large);
+        assert!(cache.get(&large.key).is_none());
+        let stats = cache.stats();
+        assert_eq!(
+            stats.entries + stats.bytes_used + stats.small_entries + stats.main_entries,
+            0
+        );
+        assert_eq!(stats.zeroized_evictions, 2);
+    }
+
+    #[test]
+    fn cache_late_fill_cannot_resurrect_invalidated_data() {
+        use std::sync::Barrier;
+
+        let cache = ShardedS3Fifo::new(1, 512, 10);
+        let old = KeyValue {
+            key: vec![3],
+            mod_revision: 2,
+            value: vec![42],
+            ..KeyValue::default()
+        };
+        for action in ["delete", "snapshot", "oversize"] {
+            let barrier = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (cached, generation) = cache.lookup(&old.key);
+                    barrier.wait();
+                    barrier.wait();
+                    assert!(cached.is_none());
+                    cache.fill(&old, generation);
+                });
+                barrier.wait();
+                match action {
+                    "delete" => cache.invalidate(&old.key),
+                    "snapshot" => cache.clear(),
+                    _ => cache.put(&KeyValue {
+                        mod_revision: 3,
+                        value: vec![1; 512],
+                        ..old.clone()
+                    }),
+                }
+                barrier.wait();
+            });
+            assert!(cache.get(&old.key).is_none());
+        }
+        let (_, generation) = cache.lookup(&old.key);
+        cache.fill(&old, generation);
+        assert_eq!(cache.get(&old.key), Some(old));
+    }
+
+    #[test]
+    fn cache_oversized_overwrites_are_visible_after_put_and_txn() {
+        let dir = tempdir().unwrap();
+        let mut cfg = MvccConfig::new(dir.path().join("values.manifest"), 42);
+        cfg.l1_max_bytes = 65536;
+        let db = MvccEngine::open(cfg, Arc::default()).unwrap();
+        let key = b"/device";
+        let get = RangeRequest::point(key.to_vec());
+        for txn in [false, true] {
+            let small = PutRequest::new(key.to_vec(), b"small".to_vec());
+            db.apply_put(0, 1, 1, &small).unwrap();
+            assert_eq!(db.range(&get, 1, 1).unwrap().kvs[0].value, small.value);
+            let big = PutRequest::new(key.to_vec(), vec![42; 8192]);
+            let ack = if txn {
+                let req = TxnRequest {
+                    success: vec![TxnOp::Put(big.clone())],
+                    ..TxnRequest::default()
+                };
+                db.apply_txn(0, 1, 1, &req).unwrap().0.header
+            } else {
+                db.apply_put(0, 1, 1, &big).unwrap().0.header
+            };
+            db.apply_put(0, 1, 1, &PutRequest::new(b"other".to_vec(), vec![9]))
+                .unwrap();
+            let latest = db.range(&get, 1, 1).unwrap();
+            assert_eq!(latest.kvs[0].mod_revision, ack.revision);
+            assert_eq!(latest.kvs[0].value, big.value);
+            assert!(db.cache().unwrap().get(key).is_none());
+            db.apply_put(0, 1, 1, &small).unwrap();
+            assert_eq!(db.range(&get, 1, 1).unwrap().kvs[0].value, small.value);
+            db.apply_delete_range(0, 1, 1, &DeleteRangeRequest::point(key.to_vec()))
+                .unwrap();
+            assert_eq!(db.range(&get, 1, 1).unwrap().count, 0);
+        }
     }
 
     #[test]
@@ -192,6 +287,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn singleflight_releases_followers_when_the_scanner_is_cancelled() {
+        let sf = RangeSingleflight::new();
+        let key = RangeFlightKey::from_request(&RangeRequest::prefix(b"/test"), 4);
+        let mut owner = Box::pin(sf.execute(key.clone(), std::future::pending));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(owner.as_mut().poll(&mut cx).is_pending());
+        let mut reader = Box::pin(sf.execute(key, || async {
+            Err(StorageError::Compacted {
+                compact_revision: 5,
+            })
+        }));
+        assert!(reader.as_mut().poll(&mut cx).is_pending());
+        drop(owner);
+        let result = tokio::time::timeout(Duration::from_millis(100), reader)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(StorageError::Compacted {
+                compact_revision: 5
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn singleflight_coalesces_concurrent_identical_range_reads() {
         let sf = Arc::new(RangeSingleflight::new());
         let executions = Arc::new(AtomicUsize::new(0));
@@ -228,10 +348,10 @@ mod tests {
     fn mvcc_historical_pagination_tombstones_cas_and_aes256gcm_aad_tamper_rejection() {
         let tmp = tempdir().unwrap();
         let cong = Arc::new(ChoCongestionController::default());
-        let mut cfg = MvccConfig::new(tmp.path().join("mvcc.redb"), 1001);
+        let mut cfg = MvccConfig::new(tmp.path().join("mvcc.manifest"), 1001);
         cfg.encrypt_mode = EncryptMode::AllValues;
         cfg.encryption_key = Some([0x77; 32]);
-        let engine = RedbMvccEngine::open(cfg, cong).unwrap();
+        let engine = MvccEngine::open(cfg, cong).unwrap();
         assert_eq!(engine.current_revision(), 1);
 
         // Put k1, k2, k3 -> revisions 2, 3, 4.
@@ -401,10 +521,107 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_watch_order_and_previous_values_survive_compaction_and_resealing() {
+        let dir = tempdir().unwrap();
+        let open = |name: &str, key: u8| {
+            let mut config = MvccConfig::new(dir.path().join(name), 42);
+            config.encrypt_mode = EncryptMode::AllValues;
+            config.encryption_key = Some([key; 32]);
+            MvccEngine::open(config, Arc::default()).unwrap()
+        };
+        let source = open("leader", 7);
+        let put = |key: u8, value: u8| PutRequest::new(vec![key], vec![value; 80]);
+        let mut live = Vec::new();
+        for (i, ops) in [
+            vec![TxnOp::Put(put(b'z', 1)), TxnOp::Put(put(b'a', 2))],
+            vec![
+                TxnOp::DeleteRange(DeleteRangeRequest::point(vec![b'z'])),
+                TxnOp::Put(put(b'a', 3)),
+            ],
+            vec![
+                TxnOp::Put(put(b'z', 4)),
+                TxnOp::DeleteRange(DeleteRangeRequest::point(vec![b'a'])),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = TxnRequest {
+                success: ops,
+                ..TxnRequest::default()
+            };
+            let (_, batch) = source.apply_txn(i as u64 + 1, 1, 1, &req).unwrap();
+            live.push(batch.unwrap());
+        }
+        let materialize = |db: &MvccEngine, batches: &[CommittedWatchBatch]| {
+            let request = crate::proto::WatchCreateRequest {
+                key: vec![0],
+                range_end: vec![0],
+                prev_kv: true,
+                ..Default::default()
+            };
+            batches
+                .iter()
+                .map(|b| (b.revision, b.events(db.cipher(), &request).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let live = materialize(&source, &live);
+        assert_eq!(
+            materialize(&source, &source.changes_in_revision_range(2, 4).unwrap()),
+            live
+        );
+        for floor in 2..=3 {
+            source
+                .apply_compact(
+                    floor + 2,
+                    1,
+                    1,
+                    &CompactRequest {
+                        revision: floor,
+                        physical: true,
+                    },
+                )
+                .unwrap();
+            let image = postcard::to_stdvec(&source.export_snapshot().unwrap()).unwrap();
+            let restored = open(&format!("replica-{floor}"), 8);
+            restored
+                .install_snapshot(&postcard::from_bytes(&image).unwrap())
+                .unwrap();
+            assert_eq!(
+                materialize(
+                    &restored,
+                    &restored.changes_in_revision_range(floor, 4).unwrap()
+                ),
+                live[usize::try_from(floor - 2).unwrap()..]
+            );
+            for revision in floor..=4 {
+                let req = RangeRequest {
+                    key: vec![0],
+                    range_end: vec![0],
+                    revision,
+                    ..RangeRequest::default()
+                };
+                assert_eq!(
+                    source.range(&req, 1, 1).unwrap(),
+                    restored.range(&req, 1, 1).unwrap()
+                );
+            }
+            assert!(matches!(
+                restored.changes_in_revision_range(floor - 1, 4),
+                Err(StorageError::Compacted { .. })
+            ));
+            assert_eq!(
+                restored.export_snapshot().unwrap(),
+                source.export_snapshot().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn restoring_a_foreign_or_older_snapshot_preserves_committed_state() {
         let tmp = tempdir().unwrap();
-        let db = RedbMvccEngine::open(
-            MvccConfig::new(tmp.path().join("mvcc.redb"), 42),
+        let db = MvccEngine::open(
+            MvccConfig::new(tmp.path().join("mvcc.manifest"), 42),
             Arc::default(),
         )
         .unwrap();
@@ -433,28 +650,14 @@ mod tests {
         let ctrl = Arc::new(ChoCongestionController::new(2, 64));
         assert_eq!(ctrl.params().tick_scale, 10);
 
-        // 1. Low congestion (!is_dec && cong_q <= Q_LOW_U16): 0 µs group-commit delay, compaction active.
         ctrl.set_state_for_testing(Q_LOW_U16, false);
-        assert_eq!(ctrl.group_commit_delay(), Duration::ZERO);
         assert!(ctrl.compaction_step_delay(16 * 1024).is_some());
         assert_eq!(ctrl.telemetry().effective_write_limit, 64);
 
-        // 2. Mid congestion (Q_LOW..Q_HIGH, !is_dec): linear 100 µs..1 ms.
-        let mid_q = u16::midpoint(Q_LOW_U16, Q_HIGH_U16);
-        ctrl.set_state_for_testing(mid_q, false);
-        let mid_delay = ctrl.group_commit_delay();
-        assert!(mid_delay >= Duration::from_micros(500) && mid_delay <= Duration::from_micros(600));
-        ctrl.set_state_for_testing(Q_HIGH_U16, false);
-        assert_eq!(ctrl.group_commit_delay(), Duration::from_millis(1));
-
-        // 3. DEC phase: 2..5 ms group-commit delay and background compaction PAUSED!
         ctrl.set_state_for_testing(Q_HIGH_U16, true);
-        let dec_delay = ctrl.group_commit_delay();
-        assert!(dec_delay >= Duration::from_millis(2) && dec_delay <= Duration::from_millis(5));
         assert!(ctrl.compaction_step_delay(16 * 1024).is_none());
         assert!(ctrl.telemetry().compaction_paused);
 
-        // 4. Heavy congestion (cong_q >= 52428): client write backpressure tightens admission!
         ctrl.set_state_for_testing(65_000, true);
         let tightened = ctrl.telemetry().effective_write_limit;
         assert!((2..64).contains(&tightened));

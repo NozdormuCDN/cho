@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::proto::ChoWireError;
 
-/// Storage engine error across Tier 0 WAL, Tier 1 cache, Tier 2 `redb` MVCC, and AEAD encryption.
+/// Storage engine error across the WAL, cache, MVCC and AEAD encryption.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     /// Filesystem I/O failure with path context.
@@ -15,9 +15,9 @@ pub enum StorageError {
         /// Underlying OS error.
         source: std::io::Error,
     },
-    /// Embedded `redb` transaction, table, or storage error.
-    #[error("redb error: {0}")]
-    Redb(String),
+    #[doc = "Radix index operation failed."]
+    #[error("MVCC index error: {0}")]
+    Index(#[from] vart::TrieError),
     /// `postcard` serialization error.
     #[error("postcard error: {0}")]
     Postcard(#[from] postcard::Error),
@@ -68,7 +68,7 @@ impl StorageError {
             Self::LeaseAlreadyExists(id) => ChoWireError::LeaseAlreadyExists { lease_id: *id },
             Self::InvalidArgument(msg) => ChoWireError::InvalidArgument(msg.clone()),
             Self::Io { .. }
-            | Self::Redb(_)
+            | Self::Index(_)
             | Self::Postcard(_)
             | Self::Integrity(_)
             | Self::Crypto(_) => ChoWireError::Internal(self.to_string()),

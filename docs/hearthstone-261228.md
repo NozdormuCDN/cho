@@ -8,6 +8,22 @@ Capture the output of `cho storage manifest` at packaging time for each verified
 
 Keep the [host reader gate][host] in force. A missing contract, an unknown format or a failed read requires manual qualification. For a migration, rehearse both readers and preservation of writes through fallback before scheduling activation.
 
+## Volume and retention
+
+Keep the WAL, MVCC manifest, writer lock, [immutable segments][images] and local key together. Each volume belongs to its original cluster and member. Join a new member with a fresh data directory. Both encrypted modes seal Raft log payloads. During [state transfer][snapshots] the receiving member seals values with its own key. Verify [the format contract][contract] before opening an existing volume.
+
+Budget memory for live values, retained versions, pending writes and pinned snapshots. Use `spill_history` to read checkpointed historical values from the segments. The [optional point cache][config] stores decrypted copies when `l1_cache_max_bytes` is positive. Compact regularly to bound the retained revision window. The [maintenance stream][snapshots] exports a portable Cho image with decrypted records. Protect the client-side copy alongside the recovery material.
+
+## OpenRaft deployment
+
+Run a homogeneous OpenRaft group on fresh or verified compatible volumes. Use the same [peer protocol][peer] and [reader epoch][format] on every member. Initialize a fresh group with the lowest initial voter. Add members as learners and promote them after catch-up. [Membership API][membership]
+
+The [ordered log][failure] persists votes, committed log identities and purge boundaries. Size the [replication window][pipeline] with `max_pipeline_inflight`. Heartbeat requests use independent streams on the same QUIC connection. For long-haul links set `peer_profile = "wan"` consistently across members. Check the [timing profile][timing] against round trips and packet loss before activation.
+
+Stop on a failed manifest or checkpoint check. Preserve incompatible volumes offline. Any offline conversion must preserve the applied log identity, membership, encrypted values, lease grants and [retained Watch history][snapshots] in both directions before cutover.
+
+Require a current quorum for [KeepAlive][leases]. Retry an unavailable renewal through the current leader and check the lease and attached keys after a takeover.
+
 ## Per-node handoff
 
 1. Verify quorum with `cho ctl member-list`. Choose an existing stable, unleased witness key with a known committed value. Use a high-entropy, non-sensitive witness in an encrypted namespace to exercise the KEK. Keep membership and advertised addresses stable through the trial.
@@ -21,9 +37,20 @@ Keep the [host reader gate][host] in force. A missing contract, an unknown forma
 
 Use `cho ctl ready` for a bounded local status and MVCC read over the configured Unix socket. It works during leader election. A server with [supervisor notifications][notify] enabled probes that socket before reporting readiness and on each watchdog interval. Use the supervisor's shutdown deadline for process exit. STOPPING signals intent. Successful exit confirms the durable shutdown barrier.
 
+Treat a [persistence or apply failure][failure] as a failed handoff. Preserve the volume and daemon error, verify the storage device and let [WAL recovery][wal] inspect the tail. If recovery rejects an earlier segment, keep that replica offline and restore it from a verified peer. Never trim a segment by hand. Resolve requests interrupted before a reply against the committed state or a request identifier stored in the same transaction before retrying.
+
 [config]: ../src/server/config.rs
+[snapshots]: ../src/storage/mvcc/snapshot.rs
+[images]: ../src/storage/mvcc/image.rs
+[leases]: ../src/raft/node/lease.rs
 [format]: ../src/storage/mvcc.rs
 [contract]: ../src/bin/cho/storage.rs
 [host]: https://github.com/NozdormuCDN/hearthstone/blob/0ac12aa2be3bd11c724d42e67edd619fe21291c3/src/daemon/release.rs
 [probe]: ../src/server/checkpoint.rs
 [notify]: ../src/bin/cho/notify.rs
+[failure]: ../src/raft/log.rs
+[peer]: ../src/raft/tls.rs
+[membership]: ../src/raft/node/membership.rs
+[timing]: ../src/raft/types.rs
+[pipeline]: ../src/raft/network/pipeline.rs
+[wal]: ../src/storage/wal.rs

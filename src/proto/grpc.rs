@@ -234,8 +234,12 @@ pub fn encode_grpc_raw_frame(payload: &[u8]) -> Bytes {
 /// Encodes a [`ProtoMessage`] directly into a 5-byte length-prefixed gRPC [`Bytes`] frame.
 #[must_use]
 pub fn encode_grpc_message<M: ProtoMessage>(msg: &M) -> Bytes {
-    let raw = msg.to_proto_bytes();
-    encode_grpc_raw_frame(&raw)
+    let mut frame = Vec::with_capacity(64);
+    frame.extend_from_slice(&[0; GRPC_HEADER_LEN]);
+    msg.encode_proto(&mut frame);
+    let len = u32::try_from(frame.len() - GRPC_HEADER_LEN).unwrap_or(u32::MAX);
+    frame[1..GRPC_HEADER_LEN].copy_from_slice(&len.to_be_bytes());
+    Bytes::from(frame)
 }
 
 /// Decodes a single unary gRPC request/response frame into `M`.
