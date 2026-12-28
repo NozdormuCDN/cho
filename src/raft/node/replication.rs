@@ -12,28 +12,18 @@ impl RaftNode {
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let mut hb = tokio::time::interval(self.cfg.heartbeat_interval);
+        hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = hb.tick() => {
-                    if self.is_leader() {
-                        self.broadcast_replication_round();
-                    }
-                }
-                () = self.replicate_notify.notified() => {
-                    if self.is_leader() {
-                        self.broadcast_replication_round();
-                    }
-                }
-            }
+            let periodic = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = hb.tick() => true,
+                () = self.replicate_notify.notified() => false,
+            };
+            self.broadcast_replication_round(periodic);
         }
     }
 
-    fn broadcast_replication_round(self: &Arc<Self>) {
+    fn broadcast_replication_round(self: &Arc<Self>, periodic: bool) {
         let (last_wal_idx, _) = self.wal.last_index_and_term();
         let peers: Vec<(u64, Vec<String>, u64, u64, u64)> = {
             let c = self.core.lock();
@@ -45,7 +35,7 @@ impl RaftNode {
             c.voters
                 .values()
                 .chain(c.learners.values())
-                .filter(|m| m.id != self.cfg.node_id && !c.snapshot_inflight.contains(&m.id))
+                .filter(|m| m.id != self.cfg.node_id)
                 .map(|m| {
                     let next_i = c.next_index.get(&m.id).copied().unwrap_or(1).max(1);
                     (m.id, m.peer_urls.clone(), next_i, term, commit)
@@ -64,9 +54,31 @@ impl RaftNode {
             let needs_snapshot = next_idx <= comp_idx;
 
             if has_backlog || needs_snapshot {
-                // Only one pipelined replication stream per peer at a time; heartbeats still
-                // bypass it on independent QUIC bi-streams (zero HoL blocking).
                 if !self.replicating_peers.lock().insert(peer_id) {
+                    if periodic && self.contact_probes.lock().insert(peer_id) {
+                        let node = Arc::clone(self);
+                        subs.spawn(async move {
+                            let heartbeat = PeerRpcRequest::ReadQuorumPing {
+                                term,
+                                leader_id: node.cfg.node_id,
+                                read_seq: 0,
+                                commit_index: leader_commit,
+                            };
+                            let timeout =
+                                node.peer_rpc_timeout(&peer_urls, Duration::from_millis(500));
+                            if let Ok(PeerRpcResponse::ReadQuorumAck {
+                                term: peer_term, ..
+                            }) = node
+                                .peer_client
+                                .send_rpc(&peer_urls, &heartbeat, timeout)
+                                .await
+                                && peer_term > term
+                            {
+                                node.step_down_if_higher_term(peer_term);
+                            }
+                            node.contact_probes.lock().remove(&peer_id);
+                        });
+                    }
                     continue;
                 }
                 let node_c = Arc::clone(self);
@@ -300,16 +312,6 @@ impl RaftNode {
         peer_urls: &[String],
         term: u64,
     ) {
-        let claimed = {
-            let mut c = self.core.lock();
-            if c.role != RaftRole::Leader || c.current_term != term {
-                return;
-            }
-            c.snapshot_inflight.insert(peer_id)
-        };
-        if !claimed {
-            return;
-        }
         let snap_res = self.mvcc.export_snapshot();
         if let Ok(snap) = snap_res
             && let Ok(blob) = postcard::to_stdvec(&snap)
@@ -340,7 +342,6 @@ impl RaftNode {
                 Err(_) => {}
             }
         }
-        self.core.lock().snapshot_inflight.remove(&peer_id);
         self.advance_leader_commit_index();
     }
 
@@ -422,6 +423,66 @@ mod tests {
         tests::{single_node_with_tls, test_tls_material},
     };
     use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
+
+    #[tokio::test]
+    async fn replication_backlog_keeps_leader_contact_without_publishing_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls = test_tls_material();
+        let node = single_node_with_tls(&dir, &tls);
+        node.propose_command(RaftCommand::Noop).await.unwrap();
+        let config =
+            QuicServerConfig::try_from(build_quic_mtls_server_config(&tls).unwrap()).unwrap();
+        let endpoint = Endpoint::server(
+            ServerConfig::with_crypto(Arc::new(config)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let peer = crate::proto::ClusterMember {
+            id: 2,
+            peer_urls: vec![format!("quic://{}", endpoint.local_addr().unwrap())],
+            ..Default::default()
+        };
+        node.replicating_peers.lock().insert(peer.id);
+        node.core.lock().voters.insert(peer.id, peer);
+        let term = node.current_term();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            for _ in 0..2 {
+                let (mut reply, mut receive) = connection.accept_bi().await.unwrap();
+                let raw = receive.read_to_end(4096).await.unwrap();
+                let rpc = crate::proto::fast_rpc::decode_fast_frame::<PeerRpcRequest>(
+                    &raw,
+                    DEFAULT_MAX_FAST_FRAME_BYTES,
+                )
+                .unwrap();
+                let PeerRpcRequest::ReadQuorumPing {
+                    term: seen,
+                    leader_id,
+                    read_seq,
+                    ..
+                } = rpc
+                else {
+                    panic!("backlog triggered duplicate replication")
+                };
+                assert_eq!((seen, leader_id), (term, node.node_id()));
+                let ack = PeerRpcResponse::ReadQuorumAck {
+                    term,
+                    from_id: 2,
+                    read_seq,
+                    ok: true,
+                };
+                reply
+                    .write_all(&encode_fast_frame(&ack, DEFAULT_MAX_FAST_FRAME_BYTES).unwrap())
+                    .await
+                    .unwrap();
+                reply.finish().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(node.core.lock().match_index.get(&2), None);
+        node.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn replication_timeout_evicts_a_peer_that_accepted_the_stream_without_replying() {
