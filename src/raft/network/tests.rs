@@ -10,11 +10,11 @@ use tokio::time::timeout;
 fn peers() -> (Link, Endpoint) {
     let tls = test_tls_material();
     let config = QuicServerConfig::try_from(build_quic_mtls_server_config(&tls).unwrap()).unwrap();
-    let endpoint = Endpoint::server(
-        ServerConfig::with_crypto(Arc::new(config)),
-        "127.0.0.1:0".parse().unwrap(),
-    )
-    .unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(65_536u32.into());
+    let mut server = ServerConfig::with_crypto(Arc::new(config));
+    server.transport_config(Arc::new(transport));
+    let endpoint = Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
     let link = Link {
         net: Network {
             cluster: 42,
@@ -23,6 +23,7 @@ fn peers() -> (Link, Endpoint) {
             progress_timeout: Duration::from_millis(400),
         },
         target: 3,
+        heartbeat: false,
         urls: vec![format!("quic://{}", endpoint.local_addr().unwrap())],
     };
     (link, endpoint)
@@ -140,4 +141,126 @@ async fn invalid_or_missing_progress_evicts_the_peer() {
         .unwrap();
         assert!(link.net.client.observed_rtt(&link.urls).is_none());
     }
+}
+
+#[tokio::test]
+async fn a_single_inflight_append_can_span_heartbeat_intervals() {
+    let (mut link, server) = peers();
+    link.net.inflight = 1;
+    let mut heartbeat = link
+        .net
+        .new_heartbeat_client(
+            3,
+            &ClusterMember {
+                id: 3,
+                peer_urls: link.urls.clone(),
+                ..ClusterMember::default()
+            },
+        )
+        .await;
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let server = async {
+        let connection = server.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = header(&connection).await;
+        let append: AppendEntriesRequest<RaftTypes> =
+            read_fast_frame(&mut recv, FRAME).await.unwrap().unwrap();
+        started.send(()).unwrap();
+        let (mut tx, mut rx) = connection.accept_bi().await.unwrap();
+        let Some((42_u64, 3_u64, Request::Append(ping))) =
+            read_fast_frame(&mut rx, FRAME).await.unwrap()
+        else {
+            panic!("expected an independent heartbeat");
+        };
+        assert_eq!(ping.entries, []);
+        write_fast_frame(&mut tx, &Response::Append(Ok(ping.last_log_id())), FRAME)
+            .await
+            .unwrap();
+        tx.finish().unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let ack: StreamAppendResult<RaftTypes> = Ok(append.last_log_id());
+        write_fast_frame(&mut send, &ack, FRAME).await.unwrap();
+        send.finish().unwrap();
+        connection
+    };
+    let append = async {
+        let mut stream = link
+            .stream_append(
+                stream::iter([request(7)]),
+                RPCOption::new(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().unwrap(),
+            Some(id(2, 7))
+        );
+    };
+    let heartbeat = async {
+        waiting.await.unwrap();
+        let mut empty = request(7);
+        empty.entries.clear();
+        let mut stream = heartbeat
+            .stream_append(
+                stream::iter([empty]),
+                RPCOption::new(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().unwrap(),
+            Some(id(2, 6))
+        );
+    };
+    timeout(Duration::from_secs(2), async {
+        tokio::join!(server, append, heartbeat)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_flow_controlled_frame_cannot_block_an_earlier_ack() {
+    let (mut link, server) = peers();
+    let (received, resume) = tokio::sync::oneshot::channel();
+    let server = async {
+        let connection = server.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = header(&connection).await;
+        let first: AppendEntriesRequest<RaftTypes> =
+            read_fast_frame(&mut recv, FRAME).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let ack: StreamAppendResult<RaftTypes> = Ok(first.last_log_id());
+        write_fast_frame(&mut send, &ack, FRAME).await.unwrap();
+        resume.await.unwrap();
+        let second: AppendEntriesRequest<RaftTypes> =
+            read_fast_frame(&mut recv, FRAME).await.unwrap().unwrap();
+        let ack: StreamAppendResult<RaftTypes> = Ok(second.last_log_id());
+        write_fast_frame(&mut send, &ack, FRAME).await.unwrap();
+        send.finish().unwrap();
+        connection
+    };
+    let send = async {
+        let mut large = request(2);
+        large.entries[0].payload = openraft::entry::EntryPayload::Normal(
+            crate::raft::RaftCommand::Put(crate::proto::PutRequest::new(vec![1], vec![7; 1 << 20])),
+        );
+        let mut replies = link
+            .stream_append(
+                stream::iter([request(1), large]),
+                RPCOption::new(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            replies.next().await.unwrap().unwrap().unwrap(),
+            Some(id(2, 1))
+        );
+        received.send(()).unwrap();
+        assert_eq!(
+            replies.next().await.unwrap().unwrap().unwrap(),
+            Some(id(2, 2))
+        );
+    };
+    timeout(Duration::from_secs(3), async { tokio::join!(server, send) })
+        .await
+        .unwrap();
 }

@@ -61,6 +61,7 @@ pub(super) struct Link {
     net: Network,
     target: u64,
     urls: Vec<String>,
+    heartbeat: bool,
 }
 
 #[expect(
@@ -75,12 +76,13 @@ impl RaftNetworkFactory<RaftTypes> for Network {
             net: self.clone(),
             target,
             urls: node.peer_urls.clone(),
+            heartbeat: false,
         }
     }
 
     async fn new_heartbeat_client(&mut self, target: u64, node: &ClusterMember) -> Link {
         let mut link = self.new_client(target, node).await;
-        link.net.inflight = 1;
+        link.heartbeat = true;
         link
     }
 }
@@ -171,7 +173,7 @@ impl RaftNetworkV2<RaftTypes> for Link {
     where
         S: Stream<Item = AppendEntriesRequest<RaftTypes>> + OptionalSend + Unpin + 'static,
     {
-        if self.net.inflight <= 1 {
+        if self.heartbeat {
             return openraft::network::stream_append_sequential(self, input, option);
         }
         Box::pin(async move {

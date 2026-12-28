@@ -106,34 +106,50 @@ where
             &mut self.recv,
             1024
         ));
-        loop {
-            if let Some((item, frame)) = self
+        let received = loop {
+            if let Some((_, frame)) = self
                 .staged
-                .take_if(|(item, _)| self.bytes + item.bytes <= FRAME)
+                .as_mut()
+                .filter(|(item, _)| self.bytes + item.bytes <= FRAME)
             {
-                self.send.write_chunk(frame).await.map_err(unreachable)?;
-                self.bytes += item.bytes;
-                self.waiting.push_back(item);
+                tokio::select! {
+                    biased;
+                    received = &mut reply, if !self.waiting.is_empty() => break received,
+                    sent = self.send.write_chunks(std::slice::from_mut(frame)) => sent.map_err(unreachable)?,
+                };
+                if frame.is_empty()
+                    && let Some((item, _)) = self.staged.take()
+                {
+                    self.bytes += item.bytes;
+                    self.waiting.push_back(item);
+                }
+                continue;
             }
             let ready = self.staged.is_none()
                 && self.waiting.len() < self.peer.net.inflight
                 && !self.input.is_terminated();
             tokio::select! {
                 biased;
-                received = &mut reply => {
-                    let ack = received.map_err(unreachable)?.ok_or_else(|| unreachable("missing replication reply"))?;
-                    let sent = self.waiting.pop_front().ok_or_else(|| unreachable("unsolicited acknowledgement"))?;
-                    self.bytes -= sent.bytes;
-                    match ack {
-                        Ok(log) if log != sent.last => return Err(unreachable("unexpected acknowledged log")),
-                        Err(StreamAppendError::Conflict(log)) if Some(log) != sent.previous => return Err(unreachable("unexpected log conflict")),
-                        _ => return Ok(ack.map_err(Into::into)),
-                    }
-                }
+                received = &mut reply => break received,
                 request = self.input.next(), if ready => {
                     self.staged = request.as_ref().map(Inflight::encode).transpose()?;
                 }
             }
+        };
+        let ack = received
+            .map_err(unreachable)?
+            .ok_or_else(|| unreachable("missing replication reply"))?;
+        let sent = self
+            .waiting
+            .pop_front()
+            .ok_or_else(|| unreachable("unsolicited acknowledgement"))?;
+        self.bytes -= sent.bytes;
+        match ack {
+            Ok(log) if log != sent.last => Err(unreachable("unexpected acknowledged log")),
+            Err(StreamAppendError::Conflict(log)) if Some(log) != sent.previous => {
+                Err(unreachable("unexpected log conflict"))
+            }
+            _ => Ok(ack.map_err(Into::into)),
         }
     }
 }

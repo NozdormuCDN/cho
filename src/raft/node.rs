@@ -33,6 +33,8 @@ use crate::raft::types::{
 };
 use crate::raft::watch::{WatchHub, WatchSubscription};
 
+const MIN_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[doc = "The client-facing handle for one `OpenRaft` group."]
 pub struct RaftNode {
     cfg: RaftConfig,
@@ -105,7 +107,7 @@ impl RaftNode {
         let network = Network {
             cluster: cfg.cluster_id,
             inflight: cfg.max_pipeline_inflight.clamp(1, 64),
-            progress_timeout: cfg.election_timeout_max,
+            progress_timeout: MIN_COMMIT_TIMEOUT.max(cfg.election_timeout_max),
             client: peer_client,
         };
         let machine = Machine::open(cfg.node_id, mvcc, cfg.watch_broadcast_capacity)?;
@@ -295,12 +297,11 @@ impl RaftNode {
             .filter(|(id, _)| **id != self.cfg.node_id)
             .filter_map(|(_, m)| self.network.client.observed_rtt(&m.peer_urls))
             .max();
-        let floor = Duration::from_secs(5);
         match max_rtt {
-            Some(rtt) => floor
+            Some(rtt) => MIN_COMMIT_TIMEOUT
                 .max(rtt.saturating_mul(12))
                 .min(Duration::from_secs(30)),
-            None => floor,
+            None => MIN_COMMIT_TIMEOUT,
         }
     }
 
