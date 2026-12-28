@@ -47,6 +47,7 @@ storage = [
     "proto",
     "dep:aws-lc-rs",
     "dep:crc32fast",
+    "dep:dredge",
     "dep:parking_lot",
     "dep:redb",
     "dep:secrecy",
@@ -88,6 +89,7 @@ aws-lc-rs = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 crc32fast = { workspace = true, optional = true }
+dredge = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
@@ -154,11 +156,12 @@ repository = "https://github.com/NozdormuCDN/cho"
 
 [workspace.dependencies]
 # Layer-0 fixed-point congestion control & QUIC SSCP-PROB adapter (MITNC-1.0)
-windlord = { version = "0.1.1", default-features = false }
+windlord = { version = "0.2.0", default-features = false }
 
 # Serialization, framing, and safety primitives
 bytes = "1.12"
 crc32fast = "1.5"
+dredge = { package = "dredge-ng", version = "0.11.0", default-features = false }
 postcard = { version = "1.1", features = ["use-std"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
