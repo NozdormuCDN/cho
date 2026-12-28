@@ -8,6 +8,12 @@ Capture the output of `cho storage manifest` at packaging time for each verified
 
 Keep the [host reader gate][host] in force. A missing contract, an unknown format or a failed read requires manual qualification. For a migration, rehearse both readers and preservation of writes through fallback before scheduling activation.
 
+## Volume and retention
+
+Keep the WAL, MVCC manifest, writer lock, [immutable segments][images] and local key together. Both encrypted modes seal Raft log payloads. During [state transfer][snapshots] the receiving member seals values with its own key. Verify [the format contract][contract] before opening an existing volume.
+
+Budget memory for live values, retained versions, pending writes and pinned snapshots. Use `spill_history` to read checkpointed historical values from the segments. The [optional point cache][config] stores decrypted copies when `l1_cache_max_bytes` is positive. Compact regularly to bound the retained revision window.
+
 ## OpenRaft deployment
 
 Run a homogeneous OpenRaft group on fresh or verified compatible volumes. Use the same [peer protocol][peer] and [reader epoch][format] on every member. Initialize a fresh group with the lowest initial voter. Add members as learners and promote them after catch-up. [Membership API][membership]
@@ -35,6 +41,7 @@ Treat a [persistence or apply failure][failure] as a failed handoff. Preserve th
 
 [config]: ../src/server/config.rs
 [snapshots]: ../src/storage/mvcc/snapshot.rs
+[images]: ../src/storage/mvcc/image.rs
 [leases]: ../src/raft/node/lease.rs
 [format]: ../src/storage/mvcc.rs
 [contract]: ../src/bin/cho/storage.rs

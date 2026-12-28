@@ -13,7 +13,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use crate::raft::types::{RaftError, RaftTlsMaterial};
 
 /// ALPN protocol identifier for `:2380` Raft peer QUIC transport.
-pub const PEER_QUIC_ALPN: &[u8] = b"cho-openraft-quic/2";
+pub const PEER_QUIC_ALPN: &[u8] = b"cho-openraft-quic/4";
 
 /// Target OS UDP receive/send buffer size (`8 MiB`) for high-BDP cross-continent QUIC links.
 pub const PEER_UDP_SOCKET_BUFFER_BYTES: usize = 8 * 1024 * 1024;

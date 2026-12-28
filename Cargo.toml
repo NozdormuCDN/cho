@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license-file = "LICENSE"
-repository = "https://github.com/NozdormuCDN/cho"
+repository.workspace = true
 readme = "README.md"
 keywords = ["etcd", "raft", "mvcc", "consensus", "quic"]
 categories = ["database-implementations", "network-programming"]
@@ -50,7 +50,7 @@ storage = [
     "dep:crc32fast",
     "dep:dredge",
     "dep:parking_lot",
-    "dep:redb",
+    "dep:vart",
     "dep:secrecy",
     "dep:tracing",
     "dep:windlord",
@@ -103,7 +103,7 @@ parking_lot = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
 quinn-proto = { workspace = true, optional = true }
-redb = { workspace = true, optional = true }
+vart = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
@@ -191,7 +191,7 @@ hyper = { version = "1.13", default-features = false, features = ["client", "htt
 hyper-util = { version = "0.1.21", default-features = false, features = ["http1", "http2", "server", "server-auto", "server-graceful", "tokio"] }
 mimalloc = "0.1.52"
 parking_lot = "0.12"
-redb = "4.4"
+vart = "=0.11.0"
 socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3.27"
 tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time", "fs"] }

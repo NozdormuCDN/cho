@@ -1,20 +1,7 @@
-//! Three-tier storage engine and `windlord-prob` congestion controller for `cho`:
-//! - **Tier 0 ([`wal::RegionWal`])**: Pre-allocated sequential segment files (`28B` magic +
-//!   `crc32fast` headers), group-commit `FileExt::write_at` + `sync_data()`, lock-free
-//!   `FileExt::read_at`, whole-segment `unlink` snapshot pruning, and crash-tail recovery.
-//! - **Tier 1 ([`cache::ShardedS3Fifo`] + [`cache::RangeSingleflight`])**: Scan-resistant
-//!   `10% Small / 90% Main + Ghost` compact-slot plaintext arena with explicit `zeroize` on
-//!   eviction and Singleflight range-read coalescing.
-//! - **Tier 2 ([`mvcc::RedbMvccEngine`])**: Composite `(key, !rev_be)` multi-version B-Tree with
-//!   O(log N) historical snapshot pagination, `REV_INDEX` watch catch-up & incremental
-//!   `Compact(rev)`, `aws-lc-rs` `AES-256-GCM` envelope encryption (`AAD = key || mod_rev.to_le_bytes()`),
-//!   and amortized batch commits.
-//! - **Congestion Control ([`congestion::ChoCongestionController`])**: `windlord-prob`
-//!   (`104B ProbEngine` + `16B BudgetPacer`) calibrated at `tick_scale = 10` (`100 ns/tick`).
-
 pub mod cache;
 pub mod congestion;
 pub mod error;
+#[doc = "Versioned radix indexes, event retention and immutable recovery images."]
 pub mod mvcc;
 pub mod wal;
 
@@ -25,8 +12,8 @@ pub use congestion::{
 };
 pub use error::StorageError;
 pub use mvcc::{
-    CommittedWatchBatch, EncryptMode, MvccConfig, MvccSnapshotData, RedbMvccEngine,
-    SnapshotKeyVersion, StoredLease, ValueCipher, decode_composite_key, encode_composite_key,
+    CommittedWatchBatch, EncryptMode, MvccConfig, MvccEngine, MvccSnapshotData, SnapshotKeyVersion,
+    StoredLease, ValueCipher, decode_composite_key, encode_composite_key,
 };
 pub use wal::{
     DEFAULT_WAL_SEGMENT_BYTES, RegionWal, WAL_HEADER_LEN, WAL_MAGIC, WalHardState, WalLogEntry,
@@ -97,7 +84,6 @@ mod tests {
                 .write(true)
                 .open(last_seg)
                 .unwrap();
-            // Find the zero-filled tail offset and write a torn CHOW header + corrupt CRC.
             let len = f.metadata().unwrap().len();
             let mut buf = vec![0u8; usize::try_from(len).unwrap()];
             f.read_at(&mut buf, 0).unwrap();
@@ -220,9 +206,9 @@ mod tests {
     #[test]
     fn cache_oversized_overwrites_are_visible_after_put_and_txn() {
         let dir = tempdir().unwrap();
-        let mut cfg = MvccConfig::new(dir.path().join("values.redb"), 42);
+        let mut cfg = MvccConfig::new(dir.path().join("values.manifest"), 42);
         cfg.l1_max_bytes = 65536;
-        let db = RedbMvccEngine::open(cfg, Arc::default()).unwrap();
+        let db = MvccEngine::open(cfg, Arc::default()).unwrap();
         let key = b"/device";
         let get = RangeRequest::point(key.to_vec());
         for txn in [false, true] {
@@ -244,7 +230,7 @@ mod tests {
             let latest = db.range(&get, 1, 1).unwrap();
             assert_eq!(latest.kvs[0].mod_revision, ack.revision);
             assert_eq!(latest.kvs[0].value, big.value);
-            assert!(db.cache().get(key).is_none());
+            assert!(db.cache().unwrap().get(key).is_none());
             db.apply_put(0, 1, 1, &small).unwrap();
             assert_eq!(db.range(&get, 1, 1).unwrap().kvs[0].value, small.value);
             db.apply_delete_range(0, 1, 1, &DeleteRangeRequest::point(key.to_vec()))
@@ -337,10 +323,10 @@ mod tests {
     fn mvcc_historical_pagination_tombstones_cas_and_aes256gcm_aad_tamper_rejection() {
         let tmp = tempdir().unwrap();
         let cong = Arc::new(ChoCongestionController::default());
-        let mut cfg = MvccConfig::new(tmp.path().join("mvcc.redb"), 1001);
+        let mut cfg = MvccConfig::new(tmp.path().join("mvcc.manifest"), 1001);
         cfg.encrypt_mode = EncryptMode::AllValues;
         cfg.encryption_key = Some([0x77; 32]);
-        let engine = RedbMvccEngine::open(cfg, cong).unwrap();
+        let engine = MvccEngine::open(cfg, cong).unwrap();
         assert_eq!(engine.current_revision(), 1);
 
         // Put k1, k2, k3 -> revisions 2, 3, 4.
@@ -516,7 +502,7 @@ mod tests {
             let mut config = MvccConfig::new(dir.path().join(name), 42);
             config.encrypt_mode = EncryptMode::AllValues;
             config.encryption_key = Some([key; 32]);
-            RedbMvccEngine::open(config, Arc::default()).unwrap()
+            MvccEngine::open(config, Arc::default()).unwrap()
         };
         let source = open("leader", 7);
         let put = |key: u8, value: u8| PutRequest::new(vec![key], vec![value; 80]);
@@ -542,7 +528,23 @@ mod tests {
             let (_, batch) = source.apply_txn(i as u64 + 1, 1, 1, &req).unwrap();
             live.push(batch.unwrap());
         }
-        assert_eq!(source.changes_in_revision_range(2, 4).unwrap(), live);
+        let materialize = |db: &MvccEngine, batches: &[CommittedWatchBatch]| {
+            let request = crate::proto::WatchCreateRequest {
+                key: vec![0],
+                range_end: vec![0],
+                prev_kv: true,
+                ..Default::default()
+            };
+            batches
+                .iter()
+                .map(|b| (b.revision, b.events(db.cipher(), &request).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let live = materialize(&source, &live);
+        assert_eq!(
+            materialize(&source, &source.changes_in_revision_range(2, 4).unwrap()),
+            live
+        );
         for floor in 2..=3 {
             source
                 .apply_compact(
@@ -561,7 +563,10 @@ mod tests {
                 .install_snapshot(&postcard::from_bytes(&image).unwrap())
                 .unwrap();
             assert_eq!(
-                restored.changes_in_revision_range(floor, 4).unwrap(),
+                materialize(
+                    &restored,
+                    &restored.changes_in_revision_range(floor, 4).unwrap()
+                ),
                 live[usize::try_from(floor - 2).unwrap()..]
             );
             for revision in floor..=4 {
@@ -590,8 +595,8 @@ mod tests {
     #[test]
     fn restoring_a_foreign_or_older_snapshot_preserves_committed_state() {
         let tmp = tempdir().unwrap();
-        let db = RedbMvccEngine::open(
-            MvccConfig::new(tmp.path().join("mvcc.redb"), 42),
+        let db = MvccEngine::open(
+            MvccConfig::new(tmp.path().join("mvcc.manifest"), 42),
             Arc::default(),
         )
         .unwrap();

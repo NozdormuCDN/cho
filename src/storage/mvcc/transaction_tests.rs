@@ -1,5 +1,5 @@
 use super::*;
-use crate::proto::{CompareOp, TxnCompare, TxnOp, TxnOpResponse, TxnRequest};
+use crate::proto::{CompareOp, RangeRequest, TxnCompare, TxnOp, TxnOpResponse, TxnRequest};
 use tempfile::tempdir;
 
 fn put(key: &[u8]) -> TxnOp {
@@ -16,8 +16,7 @@ fn transaction(ops: Vec<TxnOp>) -> TxnRequest {
 #[test]
 fn transaction_rolls_back_invalid_revisions_and_lease_attachments() {
     let dir = tempdir().unwrap();
-    let db =
-        RedbMvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
+    let db = MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
     let key = b"k";
     let mut req = PutRequest::new(key.to_vec(), b"first".to_vec());
     db.apply_put(1, 1, 1, &req).unwrap();
@@ -34,7 +33,7 @@ fn transaction_rolls_back_invalid_revisions_and_lease_attachments() {
     )
     .unwrap();
     db.apply_lease_grant(4, 1, 1, 39, 60).unwrap();
-    let before = db.unsynced_commits.load(Ordering::Relaxed);
+    let before = db.export_snapshot().unwrap();
     req.lease = 39;
     req.value = b"marker".to_vec();
     let put = TxnOp::Put(req);
@@ -74,7 +73,7 @@ fn transaction_rolls_back_invalid_revisions_and_lease_attachments() {
                     ));
                 }
                 assert_eq!(db.applied_position(), (4, 1));
-                assert_eq!(db.unsynced_commits.load(Ordering::Relaxed), before);
+                assert_eq!(db.export_snapshot().unwrap(), before);
                 assert_eq!(db.current_revision(), 3);
                 assert_eq!(db.get_lease(39).unwrap().unwrap().attached_keys.len(), 0);
                 assert_eq!(db.changes_in_revision_range(4, 5).unwrap().len(), 0);
@@ -114,8 +113,7 @@ fn transaction_rolls_back_invalid_revisions_and_lease_attachments() {
 #[test]
 fn transaction_rejects_intersecting_writes_only_on_shared_paths() {
     let dir = tempdir().unwrap();
-    let db =
-        RedbMvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
+    let db = MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
     let delete = TxnOp::DeleteRange(DeleteRangeRequest::prefix(b"/".to_vec()));
     let branch = TxnRequest {
         success: vec![put(b"/k")],
@@ -153,8 +151,7 @@ fn transaction_rejects_intersecting_writes_only_on_shared_paths() {
 #[test]
 fn transaction_checks_untaken_inputs_and_duplicate_compaction() {
     let dir = tempdir().unwrap();
-    let db =
-        RedbMvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
+    let db = MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
     for invalid in [
         TxnOp::Put(PutRequest {
             ignore_value: true,
@@ -208,8 +205,7 @@ fn transaction_checks_untaken_inputs_and_duplicate_compaction() {
 #[test]
 fn transaction_compares_use_the_pre_transaction_snapshot() {
     let dir = tempdir().unwrap();
-    let db =
-        RedbMvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
+    let db = MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
     let nested = TxnRequest {
         compares: vec![TxnCompare::version(b"a".to_vec(), CompareOp::Equal, 0)],
         ..transaction(vec![put(b"b")])

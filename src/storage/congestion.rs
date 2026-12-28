@@ -107,7 +107,7 @@ impl ChoCongestionController {
         self.state.lock().params
     }
 
-    /// Records a completed WAL or `redb` I/O operation and updates `ProbEngine`, `BudgetPacer`,
+    /// Records a completed WAL or recovery image I/O operation and updates `ProbEngine`, `BudgetPacer`,
     /// and the client write admission limit.
     pub fn observe_io(
         &self,

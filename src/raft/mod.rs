@@ -26,7 +26,7 @@ pub(crate) type LogPayload = openraft::type_config::alias::PayloadOf<log::RaftTy
 pub use watch::{WatchHub, WatchSubscription};
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -41,9 +41,9 @@ mod tests {
         ChoFastRequest, ChoFastResponse, PutRequest, RangeRequest, WatchCreateRequest,
         prefix_range_end,
     };
-    use crate::storage::{ChoCongestionController, MvccConfig, RedbMvccEngine, RegionWal};
+    use crate::storage::{ChoCongestionController, MvccConfig, MvccEngine, RegionWal};
 
-    pub(super) fn test_tls_material() -> RaftTlsMaterial {
+    pub(crate) fn test_tls_material() -> RaftTlsMaterial {
         let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ca_params = CertificateParams::new(vec!["cho-raft-ca".to_owned()]).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -75,7 +75,7 @@ mod tests {
         let wal =
             Arc::new(RegionWal::open(dir.path().join("wal"), 4096, congestion.clone()).unwrap());
         let db = Arc::new(
-            RedbMvccEngine::open(
+            MvccEngine::open(
                 MvccConfig::new(dir.path().join("db"), 42),
                 congestion.clone(),
             )
@@ -129,7 +129,12 @@ mod tests {
         drop(node);
         let node = single_node(&tmp).await;
         assert_eq!(node.mvcc().current_revision(), 1);
-        assert_eq!(node.mvcc().changes_in_revision_range(2, 3).unwrap(), []);
+        assert!(
+            node.mvcc()
+                .changes_in_revision_range(2, 3)
+                .unwrap()
+                .is_empty()
+        );
         node.shutdown().await.unwrap();
     }
 
@@ -141,8 +146,8 @@ mod tests {
             RegionWal::open(tmp.path().join("wal"), 64 * 1024, Arc::clone(&cong)).unwrap(),
         );
         let mvcc = Arc::new(
-            RedbMvccEngine::open(
-                MvccConfig::new(tmp.path().join("mvcc.redb"), 42),
+            MvccEngine::open(
+                MvccConfig::new(tmp.path().join("mvcc.manifest"), 42),
                 Arc::clone(&cong),
             )
             .unwrap(),
@@ -232,7 +237,9 @@ mod tests {
         assert_eq!(node.role(), openraft::ServerState::Shutdown);
         let stopped = node.wal().hard_state();
         assert_eq!(node.mvcc().applied_position().0, stopped.commit_index());
-        let rejected = node.propose_command(RaftCommand::Noop).await;
+        let rejected = node
+            .propose_command(RaftCommand::Put(PutRequest::new(vec![1], vec![2])))
+            .await;
         assert_eq!(node.wal().hard_state(), stopped);
         assert!(matches!(
             rejected,

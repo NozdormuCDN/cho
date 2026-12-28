@@ -1,14 +1,13 @@
+use super::key::index_key;
 use super::{
-    KEY_REVS_TABLE, META_TABLE, PersistedMeta, RedbMvccEngine, StoredVersionRecord,
-    encode_composite_key,
-    key::{decode_user_key, split_composite_key},
+    Change, DeleteRangeRequest, DeleteRangeResponse, MvccEngine, Root, ValueCipher, Version,
 };
 use crate::proto::{
     KeyValue, RangeOptions, RangeRequest, RangeResponse, ResponseHeader, SortOrder, SortTarget,
 };
 use crate::storage::{RangeFlightKey, StorageError};
-use redb::{ReadableDatabase, ReadableTable};
 use std::ops::Bound;
+use std::sync::Arc;
 
 impl RangeOptions {
     fn matches(self, create: u64, modified: u64) -> bool {
@@ -133,65 +132,68 @@ impl<'a> Page<'a> {
     }
 }
 
-impl RedbMvccEngine {
-    /// Synchronous MVCC `Range` query checking the `compacted_revision` `AtomicU64` fast gate,
-    /// consulting Tier 1 `ShardedS3Fifo` on latest point lookups, and falling back to O(log N)
-    /// multi-version B-Tree leapfrogging in `redb`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError::Compacted`] when `0 < req.revision < compacted_revision` or
-    /// [`StorageError::FutureRevision`] when `req.revision > current_revision`.
+impl MvccEngine {
+    #[doc = "Queries a single published head or retained historical revision."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects unavailable revisions and unreadable values."]
     pub fn range(
         &self,
         req: &RangeRequest,
         member_id: u64,
         raft_term: u64,
     ) -> Result<RangeResponse, StorageError> {
-        let mut fill_generation = None;
-        if req.range_end.is_empty() && req.revision == 0 {
-            let revision = self.current_revision();
-            let (hit, generation) = self.cache.lookup(&req.key);
-            if let Some(kv) = hit
-                && kv.mod_revision <= revision
+        let mut fill = None;
+        if req.revision == 0
+            && req.range_end.is_empty()
+            && let Some(cache) = self.cache()
+        {
+            let head = self.current_revision();
+            let (found, generation) = cache.lookup(&req.key);
+            if let Some(hit) = found
+                && hit.mod_revision <= head
             {
                 return Ok(
-                    req.point_response(self.make_header(member_id, raft_term, revision), Some(kv))
+                    req.point_response(self.make_header(member_id, raft_term, head), Some(hit))
                 );
             }
             if !req.keys_only && !req.count_only {
-                fill_generation = Some(generation);
+                fill = Some((cache, generation));
             }
         }
-
-        let rtxn = self
-            .db
-            .begin_read()
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let metadata = rtxn
-            .open_table(META_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let snapshot = PersistedMeta::read(&metadata)?;
-        let cur_rev = snapshot.current_revision;
-        let target_rev = snapshot.resolve_revision(req.revision, cur_rev)?;
-        let header = self.make_header(member_id, raft_term, cur_rev);
-        let tbl = rtxn
-            .open_table(KEY_REVS_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let resp = self.scan_table_at_revision(&tbl, req, target_rev, header)?;
-
-        if let (Some(generation), Some(kv)) = (fill_generation, resp.kvs.first()) {
-            self.cache.fill(kv, generation);
+        let root = self.root.read();
+        let head = root.meta.current_revision;
+        let target = root.meta.resolve_revision(req.revision, head)?;
+        let target = if target == head { 0 } else { target };
+        let header = self.make_header(member_id, raft_term, head);
+        if !req.range_end.is_empty() {
+            let pinned = root.clone();
+            drop(root);
+            return pinned.scan(&self.cipher, req, target, header);
         }
-        Ok(resp)
+        let found = root.get(&req.key, target);
+        drop(root);
+        let kv = found
+            .map(|row| {
+                let include = !req.keys_only
+                    && !req.count_only
+                    && req
+                        .options
+                        .matches(row.meta.create_revision, row.meta.mod_revision);
+                row.project(&self.cipher, include)
+            })
+            .transpose()?;
+        let response = req.point_response(header, kv);
+        if let Some((cache, generation)) = fill
+            && let Some(kv) = response.kvs.first()
+        {
+            cache.fill(kv, generation);
+        }
+        Ok(response)
     }
 
-    /// Async `Range` query that coalesces concurrent identical multi-key range reads through
-    /// [`RangeSingleflight`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] on compacted/future revision or storage failure.
+    #[doc = "Coalesces identical scans at the same pinned revision."]
+    #[doc = "# Errors"]
+    #[doc = "Reports the same failures as a direct range."]
     pub async fn range_coalesced(
         &self,
         req: RangeRequest,
@@ -201,131 +203,120 @@ impl RedbMvccEngine {
         if req.range_end.is_empty() {
             return self.range(&req, member_id, raft_term);
         }
-        let rtxn = self
-            .db
-            .begin_read()
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let metadata = rtxn
-            .open_table(META_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let snapshot = PersistedMeta::read(&metadata)?;
-        let head = snapshot.current_revision;
-        let target = snapshot.resolve_revision(req.revision, head)?;
+        let root = self.root.read().clone();
+        let head = root.meta.current_revision;
+        let target = root.meta.resolve_revision(req.revision, head)?;
+        let target = if target == head { 0 } else { target };
         let flight_key = RangeFlightKey::from_request(&req, head);
         let mut response = self
             .singleflight
             .execute(flight_key, || async {
-                let table = rtxn
-                    .open_table(KEY_REVS_TABLE)
-                    .map_err(|e| StorageError::Redb(e.to_string()))?;
-                self.scan_table_at_revision(&table, &req, target, ResponseHeader::default())
+                root.scan(&self.cipher, &req, target, ResponseHeader::default())
             })
             .await?;
         response.header = self.make_header(member_id, raft_term, head);
         Ok(response)
     }
+}
 
-    pub(super) fn scan_table_at_revision<T>(
+impl Root {
+    fn visit(
         &self,
-        tbl: &T,
-        req: &RangeRequest,
-        target_rev: u64,
-        header: ResponseHeader,
-    ) -> Result<RangeResponse, StorageError>
-    where
-        T: ReadableTable<&'static [u8], &'static [u8]>,
-    {
-        const SEEK_AFTER: usize = 8;
-
-        if req.range_end.is_empty() {
-            let found = self.cipher.lookup_key_at_rev(
-                tbl,
-                &req.key,
-                target_rev,
-                req.keys_only || req.count_only,
-            )?;
-            return Ok(req.point_response(header, found));
+        key: &[u8],
+        end: &[u8],
+        revision: u64,
+        mut visitor: impl FnMut(&Arc<Version>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        if end.is_empty() {
+            if let Some(row) = self.get(key, revision) {
+                visitor(&row)?;
+            }
+            return Ok(());
         }
-
-        let start = encode_composite_key(&req.key, target_rev);
-        let end = (req.range_end != [0]).then(|| encode_composite_key(&req.range_end, u64::MAX));
-        let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-        let scan = |lower: Bound<&[u8]>| {
-            tbl.range::<&[u8]>((lower, upper))
-                .map_err(|e| StorageError::Redb(e.to_string()))
+        if end != [0] && key >= end {
+            return Ok(());
+        }
+        let lower = Bound::Included(index_key(key));
+        let upper = if end == [0] {
+            Bound::Unbounded
+        } else {
+            Bound::Excluded(index_key(end))
         };
-        let mut iter = scan(Bound::Included(start.as_slice()))?;
-        let mut previous = Vec::new();
-        let mut resolved = false;
-        let mut skipped = 0;
+        let mut accept = |row: &Arc<Version>| {
+            if row.meta.version == 0 {
+                return Ok(());
+            }
+            visitor(row)
+        };
+        if revision == 0 || revision > self.meta.current_revision {
+            for (_, row, _, _) in self.keys.range((lower, upper)) {
+                accept(row)?;
+            }
+        } else {
+            for (_, row, _, _) in self.keys.scan_at_ts((lower, upper), revision) {
+                accept(row)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn scan(
+        &self,
+        cipher: &ValueCipher,
+        req: &RangeRequest,
+        target: u64,
+        header: ResponseHeader,
+    ) -> Result<RangeResponse, StorageError> {
         let mut page = Page::new(req, header);
-        while let Some(item) = iter.next() {
-            let (key, record) = item.map_err(|e| StorageError::Redb(e.to_string()))?;
-            let (escaped, revision) = split_composite_key(key.value())?;
-            if previous != escaped {
-                previous.clear();
-                previous.extend_from_slice(escaped);
-                resolved = false;
-                skipped = 0;
+        self.visit(&req.key, &req.range_end, target, |row| {
+            if page.wants(row.meta.create_revision, row.meta.mod_revision) {
+                page.response
+                    .kvs
+                    .push(row.project(cipher, page.needs_value())?);
             }
-            if resolved || revision > target_rev {
-                skipped += 1;
-                if skipped == SEEK_AFTER {
-                    let seek = encode_composite_key(
-                        &decode_user_key(escaped)?,
-                        if resolved { 0 } else { target_rev },
-                    );
-                    iter = scan(if resolved {
-                        Bound::Excluded(&seek)
-                    } else {
-                        Bound::Included(&seek)
-                    })?;
-                    skipped = 0;
-                }
-                continue;
-            }
-            resolved = true;
-            let version: StoredVersionRecord<&[u8]> = postcard::from_bytes(record.value())?;
-            if version.is_tombstone || !page.wants(version.create_revision, revision) {
-                continue;
-            }
-            let key = decode_user_key(escaped)?;
-            let value = if page.needs_value() {
-                std::mem::take(&mut *self.cipher.open(&key, revision, version.envelope_value)?)
-            } else {
-                Vec::new()
-            };
-            page.response.kvs.push(KeyValue {
-                key,
-                create_revision: version.create_revision,
-                mod_revision: revision,
-                version: version.version,
-                lease: version.lease,
-                value,
-            });
-        }
+            Ok(())
+        })?;
         let deferred = page.defer_values;
-        let mut result = page.finish();
+        let mut response = page.finish();
         if deferred {
-            for kv in &mut result.kvs {
-                let key = encode_composite_key(&kv.key, kv.mod_revision);
-                let guard = tbl
-                    .get(key.as_slice())
-                    .map_err(|e| StorageError::Redb(e.to_string()))?
-                    .ok_or_else(|| {
-                        StorageError::Integrity("missing selected MVCC version".to_owned())
-                    })?;
-                let record: StoredVersionRecord<&[u8]> = postcard::from_bytes(guard.value())?;
-                kv.value = std::mem::take(&mut *self.cipher.open(
-                    &kv.key,
-                    kv.mod_revision,
-                    record.envelope_value,
-                )?);
+            for kv in &mut response.kvs {
+                let version = self.get(&kv.key, kv.mod_revision).ok_or_else(|| {
+                    StorageError::Integrity("missing selected version".to_owned())
+                })?;
+                *kv = version.project(cipher, true)?;
             }
         }
-        Ok(result)
+        Ok(response)
+    }
+
+    pub(super) fn delete(
+        &mut self,
+        req: &DeleteRangeRequest,
+        cipher: &ValueCipher,
+        events: &mut Vec<Change>,
+    ) -> Result<DeleteRangeResponse, StorageError> {
+        let revision = self.meta.current_revision + 1;
+        let mut previous = Vec::new();
+        self.visit(&req.key, &req.range_end, 0, |row| {
+            previous.push(row.clone());
+            Ok(())
+        })?;
+        let mut response = DeleteRangeResponse {
+            deleted: previous.len() as u64,
+            ..Default::default()
+        };
+        for row in previous {
+            if req.prev_kv {
+                response.prev_kvs.push(row.project(cipher, true)?);
+            }
+            let change = Change::delete(row, revision);
+            self.apply(&change)?;
+            events.push(change);
+        }
+        Ok(response)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,7 +333,7 @@ mod tests {
         let mut config = MvccConfig::new(dir.path().join("db"), 42);
         config.encrypt_mode = EncryptMode::AllValues;
         config.encryption_key = Some([17; 32]);
-        let db = RedbMvccEngine::open(config, Arc::default()).unwrap();
+        let db = MvccEngine::open(config, Arc::default()).unwrap();
         for key in [1, 2, 3, 1] {
             db.apply_put(0, 1, 1, &PutRequest::new(vec![key], vec![key; 512]))
                 .unwrap();
@@ -393,7 +384,7 @@ mod tests {
         let mut config = MvccConfig::new(dir.path().join("db"), 42);
         config.encrypt_mode = EncryptMode::AllValues;
         config.encryption_key = Some([71; 32]);
-        let db = RedbMvccEngine::open(config, Arc::default()).unwrap();
+        let db = MvccEngine::open(config, Arc::default()).unwrap();
         let keys = [
             vec![0],
             vec![0, 0],
@@ -451,8 +442,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
-        let read = db.db.begin_read().unwrap();
-        let table = read.open_table(KEY_REVS_TABLE).unwrap();
+        let root = db.root.read().clone();
         let request = RangeRequest {
             key: vec![0],
             range_end: vec![0],
@@ -474,8 +464,8 @@ mod tests {
                 while db.compact_step(7).unwrap() > 0 {}
             });
             for _ in 0..16 {
-                let pinned = db
-                    .scan_table_at_revision(&table, &request, first, ResponseHeader::default())
+                let pinned = root
+                    .scan(db.cipher(), &request, first, ResponseHeader::default())
                     .unwrap();
                 assert_eq!(pinned.kvs.len(), 8);
                 assert!(pinned.kvs.iter().all(|kv| kv.value == vec![1; 64]));
@@ -493,7 +483,7 @@ mod tests {
         let mut cfg = MvccConfig::new(dir.path().join("db"), 42);
         cfg.encrypt_mode = EncryptMode::AllValues;
         cfg.encryption_key = Some([9; 32]);
-        let db = Arc::new(RedbMvccEngine::open(cfg, Arc::default()).unwrap());
+        let db = Arc::new(MvccEngine::open(cfg, Arc::default()).unwrap());
         for (key, value) in [(b'a', 1), (b'b', 4), (b'c', 2), (b'a', 3)] {
             db.apply_put(0, 1, 1, &PutRequest::new(vec![key], vec![value]))
                 .unwrap();

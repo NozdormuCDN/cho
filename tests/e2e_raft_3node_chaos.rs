@@ -3,7 +3,7 @@
 //!    keys, and verifies replication across all 3 replicas.
 //! 2. Kills the active Leader node abruptly and verifies automatic new Leader election in `< 2s`.
 //! 3. Continues writes and watches without data loss via `ChoClient` multi-endpoint failover.
-//! 4. Restarts the killed node on its persistent WAL/`redb` directory and verifies catch-up.
+//! 4. Restarts the killed node on its persistent volume and verifies catch-up.
 //! 5. Dynamically boots a 4th node as a Raft `Learner`, runs `MemberAdd(is_learner = true)`,
 //!    verifies log/snapshot catch-up, runs `MemberPromote`, and verifies full 4-voter quorum!
 
@@ -103,6 +103,7 @@ fn build_ha_node_config(
         wal_segment_size_bytes: 32 * 1024,
         l1_cache_max_bytes: 2 * 1024 * 1024,
         l1_cache_max_entries: 1024,
+        spill_history: true,
         watch_broadcast_capacity: 256,
         election_timeout_min: Duration::from_millis(160),
         election_timeout_max: Duration::from_millis(290),

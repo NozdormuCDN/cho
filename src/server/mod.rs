@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::raft::{RaftConfig, RaftNode};
-use crate::storage::{ChoCongestionController, MvccConfig, RedbMvccEngine, RegionWal};
+use crate::storage::{ChoCongestionController, MvccConfig, MvccEngine, RegionWal};
 use tokio::net::TcpListener;
 
 pub use checkpoint::{Checkpoint, probe_local};
@@ -36,8 +36,9 @@ impl ChoNodeHandle {
     /// # Errors
     ///
     /// Returns [`ChoError`] if binding `:2379` / `:2380` / UDS, opening `RegionWal` or
-    /// `RedbMvccEngine`, or configuring `aws-lc-rs` mTLS fails.
+    /// `MvccEngine`, or configuring `aws-lc-rs` mTLS fails.
     pub async fn start_node(mut config: ChoNodeConfig) -> Result<Self, ChoError> {
+        config::is_fresh_volume(&config.data_dir)?;
         fs::create_dir_all(&config.data_dir)?;
 
         let grpc_listener = TcpListener::bind(config.grpc_listen_addr).await?;
@@ -70,21 +71,18 @@ impl ChoNodeHandle {
         let congestion = Arc::new(ChoCongestionController::default());
         let db_path = config.data_dir.join(config::MVCC_FILE);
         let wal_dir = config.data_dir.join(config::WAL_DIR);
-        if db_path.try_exists()? != wal_dir.try_exists()? {
-            return Err(ChoError::Config(
-                "incomplete Cho volume: expected mvcc.redb and wal together".to_owned(),
-            ));
-        }
         let mut mvcc_cfg = MvccConfig::new(db_path, config.cluster_id);
         mvcc_cfg.encrypt_mode = config.encrypt_mode;
         mvcc_cfg.encryption_key = config.encryption_key;
         mvcc_cfg.l1_max_bytes = config.l1_cache_max_bytes;
+        mvcc_cfg.spill_history = config.spill_history;
         mvcc_cfg.l1_max_entries = config.l1_cache_max_entries;
-        let mvcc = Arc::new(RedbMvccEngine::open(mvcc_cfg, Arc::clone(&congestion))?);
-        let wal = Arc::new(RegionWal::open(
+        let mvcc = Arc::new(MvccEngine::open(mvcc_cfg, Arc::clone(&congestion))?);
+        let wal = Arc::new(RegionWal::open_with_cipher(
             wal_dir,
             config.wal_segment_size_bytes,
             Arc::clone(&congestion),
+            Arc::clone(mvcc.cipher()),
         )?);
         fs::File::open(&config.data_dir)?.sync_all()?;
 
@@ -162,7 +160,7 @@ impl ChoNodeHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`ChoError`] if flushing WAL or `redb` fails.
+    /// Returns [`ChoError`] if flushing WAL or the state image fails.
     pub async fn shutdown(self) -> Result<(), ChoError> {
         self.raft.request_stop();
         for task in self.server_tasks {

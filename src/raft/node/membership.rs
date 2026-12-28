@@ -4,7 +4,6 @@ use crate::proto::{
     MemberListRequest, MemberListResponse, MemberPromoteRequest, MemberPromoteResponse,
     MemberRemoveRequest, MemberRemoveResponse, ResponseHeader,
 };
-use crate::storage::mvcc::descriptors;
 use openraft::impls::ChangeMembers;
 use openraft::type_config::async_runtime::WatchReceiver;
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,15 +77,6 @@ impl RaftNode {
         Ok(())
     }
 
-    fn members(&self) -> Result<Vec<ClusterMember>, ChoWireError> {
-        let membership = self
-            .mvcc()
-            .load_persisted_members()
-            .map_err(|e| e.to_wire_error())?
-            .unwrap_or_default();
-        Ok(descriptors(&membership))
-    }
-
     fn header(&self) -> ResponseHeader {
         self.mvcc().make_header(
             self.node_id(),
@@ -104,7 +94,7 @@ impl RaftNode {
         }
         Ok(ChoFastResponse::MemberList(MemberListResponse {
             header: self.header(),
-            members: self.members()?,
+            members: self.mvcc().members(),
         }))
     }
 
@@ -139,7 +129,7 @@ impl RaftNode {
         self.confirm_read_index().await?;
         if member.id == 0
             || member.peer_urls.is_empty()
-            || self.members()?.iter().any(|m| {
+            || self.mvcc().members().iter().any(|m| {
                 m.id == member.id || m.peer_urls.iter().any(|url| member.peer_urls.contains(url))
             })
         {
@@ -157,7 +147,7 @@ impl RaftNode {
         Ok(MemberAddResponse {
             header: self.header(),
             member,
-            members: self.members()?,
+            members: self.mvcc().members(),
         })
     }
 
@@ -182,7 +172,7 @@ impl RaftNode {
     ) -> Result<ChoFastResponse, ChoWireError> {
         let _gate = self.membership_change.lock().await;
         self.confirm_read_index().await?;
-        let members = self.members()?;
+        let members = self.mvcc().members();
         let node = members
             .iter()
             .find(|m| m.id == req.id)
@@ -196,7 +186,7 @@ impl RaftNode {
         self.change_members(change).await?;
         Ok(ChoFastResponse::MemberRemove(MemberRemoveResponse {
             header: self.header(),
-            members: self.members()?,
+            members: self.mvcc().members(),
         }))
     }
 
@@ -206,7 +196,7 @@ impl RaftNode {
     ) -> Result<ChoFastResponse, ChoWireError> {
         let _gate = self.membership_change.lock().await;
         self.confirm_read_index().await?;
-        let members = self.members()?;
+        let members = self.mvcc().members();
         let node = members
             .iter()
             .find(|m| m.id == req.id)
@@ -236,7 +226,7 @@ impl RaftNode {
             .await?;
         Ok(ChoFastResponse::MemberPromote(MemberPromoteResponse {
             header: self.header(),
-            members: self.members()?,
+            members: self.mvcc().members(),
         }))
     }
 }

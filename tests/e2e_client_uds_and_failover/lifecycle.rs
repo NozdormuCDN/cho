@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 
 use cho::client::ChoClient;
 use cho::proto::PutRequest;
-use cho::{ChoDaemonToml, ChoNodeHandle};
+use cho::{ChoDaemonToml, ChoNodeConfig, ChoNodeHandle};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -35,7 +35,7 @@ fn reader_contract_requires_both_directions() {
     let dir = tmp.path();
     let manifest = run(dir, &["storage", "manifest"]);
     let current = success(&manifest);
-    assert_eq!(current["writer"], 2);
+    assert_eq!(current["writer"], 4);
     let check = |candidate: &Value| {
         fs::write(dir.join("candidate"), candidate.to_string()).unwrap();
         run(dir, &["storage", "manifest", "--check", "candidate"])
@@ -175,6 +175,28 @@ async fn offline_checkpoint_checks_the_stopped_volume_without_repair_or_creation
 }
 
 #[tokio::test]
+async fn unsupported_volumes_remain_untouched_before_key_generation() {
+    for leftover in ["mvcc.redb", "mvcc.manifest.5-2.segment", "mvcc.manifest"] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let config = write_config(dir);
+        let volume = dir.join("data");
+        fs::create_dir(&volume).unwrap();
+        fs::write(volume.join(leftover), b"preserve me").unwrap();
+        let daemon = ChoDaemonToml::from_toml_path(&config).unwrap();
+        assert!(daemon.into_node_config().is_err(), "{leftover}");
+        let mut node = ChoNodeConfig::single_node(&volume, make_tls_bundle().0);
+        node.grpc_listen_addr.set_port(0);
+        node.peer_listen_addr.set_port(0);
+        node.unix_socket_path = None;
+        assert!(ChoNodeHandle::start_node(node).await.is_err());
+        assert_eq!(fs::read_dir(&volume).unwrap().count(), 1);
+        assert_eq!(fs::read(volume.join(leftover)).unwrap(), b"preserve me");
+        assert!(!dir.join("kek").exists());
+    }
+}
+
+#[tokio::test]
 async fn only_the_openraft_epoch_can_be_opened() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
@@ -194,28 +216,19 @@ async fn only_the_openraft_epoch_can_be_opened() {
         .await
         .unwrap();
     node.shutdown().await.unwrap();
-    let change_format = |value: Option<u8>| {
-        let db = redb::Database::open(dir.join("data/mvcc.redb")).unwrap();
-        let txn = db.begin_write().unwrap();
-        {
-            let mut meta = txn
-                .open_table(redb::TableDefinition::<&str, &[u8]>::new("cho_meta"))
-                .unwrap();
-            if let Some(version) = value {
-                meta.insert("format", [version].as_slice()).unwrap();
-            } else {
-                assert_eq!(meta.remove("format").unwrap().unwrap().value(), &[2]);
-            }
-        }
-        txn.commit().unwrap();
-    };
+    let manifest = dir.join("data/mvcc.manifest");
     let config = ChoDaemonToml::from_toml_path(&path).unwrap();
     let proof = cho::server::Checkpoint::capture(&config, KEY).unwrap();
     proof.verify(&config).unwrap();
-    for format in [None, Some(1), Some(99)] {
-        change_format(format);
+    let mut bytes = fs::read(&manifest).unwrap();
+    for epoch in [1, 2, 3, 99] {
+        bytes[4] = epoch;
+        let checksum = crc32fast::hash(&bytes[4..]);
+        bytes[..4].copy_from_slice(&checksum.to_le_bytes());
+        fs::write(&manifest, &bytes).unwrap();
         assert!(proof.verify(&config).is_err());
         assert!(start().await.is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), bytes);
     }
     assert!(!dir.join("run/cho.sock").exists());
 }
@@ -282,7 +295,7 @@ async fn local_readiness_survives_missing_quorum_and_checks_restored_records() {
     let isolated = ChoNodeHandle::start_node(cfg).await.unwrap();
     assert_eq!(success(&ready())["leader"], 0);
     assert!(!check().status.success());
-    let volume = dir.join("isolated/mvcc.redb");
+    let volume = dir.join("isolated/mvcc.manifest");
     fs::rename(&volume, dir.join("detached")).unwrap();
     let missing = ready();
     fs::rename(dir.join("detached"), volume).unwrap();

@@ -1,13 +1,8 @@
-use super::{
-    CacheChange, CommittedWatchBatch, KEY_REVS_TABLE, PersistedMeta, REV_INDEX_TABLE,
-    RedbMvccEngine, StorageError, StoredRevEvent,
-};
+use super::{Change, CommittedWatchBatch, MvccEngine, Root, StorageError};
 use crate::proto::{
-    CompareOp, CompareTarget, DeleteRangeRequest, DeleteRangeResponse, KeyValue, PutRequest,
-    PutResponse, RangeRequest, ResponseHeader, TxnCompare, TxnOp, TxnOpResponse, TxnRequest,
-    TxnResponse, WatchEvent, WatchEventKind, key_in_range,
+    CompareOp, CompareTarget, DeleteRangeRequest, KeyValue, PutRequest, PutResponse, RangeRequest,
+    ResponseHeader, TxnCompare, TxnOp, TxnOpResponse, TxnRequest, TxnResponse, key_in_range,
 };
-use redb::WriteTransaction;
 use std::collections::BTreeSet;
 
 fn validate_key(key: &[u8]) -> Result<(), StorageError> {
@@ -135,18 +130,17 @@ impl TxnRequest {
 }
 
 struct Transaction {
-    base: PersistedMeta,
-    history: Vec<StoredRevEvent>,
-    events: Vec<WatchEvent>,
+    root: Root,
+    events: Vec<Change>,
 }
 
 impl Transaction {
     fn visible(&self) -> u64 {
-        self.base.current_revision + u64::from(!self.history.is_empty())
+        self.root.meta.current_revision + u64::from(!self.events.is_empty())
     }
 }
 
-impl RedbMvccEngine {
+impl MvccEngine {
     /// Applies an atomic compare-and-swap [`TxnRequest`].
     ///
     /// **Strict MVCC Determinism**: `current_revision` increments by `1` **if and only if** the
@@ -165,8 +159,8 @@ impl RedbMvccEngine {
         req: &TxnRequest,
     ) -> Result<(TxnResponse, Option<CommittedWatchBatch>), StorageError> {
         req.validate()?;
-        let mut committed = self.write_gate.lock();
-        let mut meta = *committed;
+        let mut committed = self.root.write();
+        let meta = committed.meta;
         if log_index != 0 && log_index <= meta.applied_log_index {
             let hdr = self.make_header(member_id, log_term, meta.current_revision);
             return Ok((
@@ -179,45 +173,25 @@ impl RedbMvccEngine {
             ));
         }
 
-        let wtxn = self.begin_amortized_write()?;
         let mut txn = Transaction {
-            base: meta,
-            history: Vec::new(),
+            root: committed.clone(),
             events: Vec::new(),
         };
-        let (succeeded, mut responses) = self.exec_txn_recursive(&wtxn, req, &mut txn, 0)?;
-        meta.current_revision = txn.visible();
-        let header = self.make_header(member_id, log_term, meta.current_revision);
+        let (succeeded, mut responses) = self.exec_txn_recursive(req, &mut txn, 0)?;
+        let header = self.make_header(member_id, log_term, txn.visible());
         stamp_txn_headers(&mut responses, header);
         let response = TxnResponse {
             header,
             succeeded,
             responses,
         };
-        if !txn.history.is_empty() {
-            let mut rev_tbl = wtxn
-                .open_table(REV_INDEX_TABLE)
-                .map_err(|e| StorageError::Redb(e.to_string()))?;
-            let encoded = postcard::to_stdvec(&txn.history)?;
-            rev_tbl
-                .insert(meta.current_revision, encoded.as_slice())
-                .map_err(|e| StorageError::Redb(e.to_string()))?;
-        }
-        if log_index > 0 {
-            meta.applied_log_index = log_index;
-            meta.applied_log_term = log_term;
-        }
-        self.save_meta_and_commit(&mut committed, meta, wtxn, CacheChange::Events(&txn.events))?;
-        let batch = (!txn.events.is_empty()).then_some(CommittedWatchBatch {
-            revision: meta.current_revision,
-            events: txn.events,
-        });
+        let batch = self.publish(&mut txn.root, log_index, log_term, txn.events)?;
+        *committed = txn.root;
         Ok((response, batch))
     }
 
     fn exec_txn_recursive(
         &self,
-        wtxn: &WriteTransaction,
         req: &TxnRequest,
         txn: &mut Transaction,
         depth: usize,
@@ -227,9 +201,9 @@ impl RedbMvccEngine {
                 "nested Txn depth exceeded limit 16".to_owned(),
             ));
         }
-        let candidate_rev = txn.base.current_revision + 1;
-        let visible_rev = txn.base.current_revision;
-        let succeeded = self.evaluate_compares_in_wtxn(wtxn, visible_rev, &req.compares)?;
+        let candidate_rev = txn.root.meta.current_revision + 1;
+        let visible_rev = txn.root.meta.current_revision;
+        let succeeded = self.evaluate_compares(&txn.root, visible_rev, &req.compares)?;
         let ops = if succeeded {
             &req.success
         } else {
@@ -241,12 +215,9 @@ impl RedbMvccEngine {
             let cur_vis = txn.visible();
             match op {
                 TxnOp::Range(r_req) => {
-                    let target_rev = txn.base.resolve_revision(r_req.revision, cur_vis)?;
-                    let tbl = wtxn
-                        .open_table(KEY_REVS_TABLE)
-                        .map_err(|e| StorageError::Redb(e.to_string()))?;
-                    let resp = self.scan_table_at_revision(
-                        &tbl,
+                    let target_rev = txn.root.meta.resolve_revision(r_req.revision, cur_vis)?;
+                    let resp = txn.root.scan(
+                        &self.cipher,
                         r_req,
                         target_rev,
                         ResponseHeader::default(),
@@ -254,41 +225,21 @@ impl RedbMvccEngine {
                     responses.push(TxnOpResponse::Range(resp));
                 }
                 TxnOp::Put(p_req) => {
-                    let (prev_kv, new_kv) =
-                        self.exec_put_in_txn(wtxn, candidate_rev, p_req, &mut txn.history)?;
-                    txn.events.push(WatchEvent {
-                        kind: WatchEventKind::Put,
-                        kv: new_kv,
-                        prev_kv: prev_kv.clone(),
-                    });
+                    let change = txn.root.prepare_put(p_req, candidate_rev, &self.cipher)?;
+                    let prev_kv = change.previous_value(&self.cipher, p_req.prev_kv)?;
+                    txn.root.apply(&change)?;
+                    txn.events.push(change);
                     responses.push(TxnOpResponse::Put(PutResponse {
                         header: ResponseHeader::default(),
-                        prev_kv: if p_req.prev_kv { prev_kv } else { None },
+                        prev_kv,
                     }));
                 }
                 TxnOp::DeleteRange(d_req) => {
-                    let deleted_prevs = self.exec_delete_in_txn(
-                        wtxn,
-                        cur_vis,
-                        candidate_rev,
-                        d_req,
-                        &mut txn.history,
-                        &mut txn.events,
-                    )?;
-                    let deleted = deleted_prevs.len() as u64;
-                    responses.push(TxnOpResponse::DeleteRange(DeleteRangeResponse {
-                        header: ResponseHeader::default(),
-                        deleted,
-                        prev_kvs: if d_req.prev_kv {
-                            deleted_prevs
-                        } else {
-                            Vec::new()
-                        },
-                    }));
+                    let deleted = txn.root.delete(d_req, &self.cipher, &mut txn.events)?;
+                    responses.push(TxnOpResponse::DeleteRange(deleted));
                 }
                 TxnOp::Txn(sub_req) => {
-                    let (sub_ok, sub_resps) =
-                        self.exec_txn_recursive(wtxn, sub_req, txn, depth + 1)?;
+                    let (sub_ok, sub_resps) = self.exec_txn_recursive(sub_req, txn, depth + 1)?;
                     responses.push(TxnOpResponse::Txn(TxnResponse {
                         header: ResponseHeader::default(),
                         succeeded: sub_ok,
@@ -300,53 +251,29 @@ impl RedbMvccEngine {
         Ok((succeeded, responses))
     }
 
-    fn evaluate_compares_in_wtxn(
+    fn evaluate_compares(
         &self,
-        wtxn: &WriteTransaction,
+        root: &Root,
         visible_rev: u64,
         compares: &[TxnCompare],
     ) -> Result<bool, StorageError> {
-        if compares.is_empty() {
-            return Ok(true);
-        }
-        let tbl = wtxn
-            .open_table(KEY_REVS_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
         for cmp in compares {
-            if cmp.range_end.is_empty() {
-                let kv = self
-                    .cipher
-                    .lookup_key_at_rev(&tbl, &cmp.key, visible_rev, false)?;
-                if !eval_single_compare(cmp, kv.as_ref()) {
-                    return Ok(false);
-                }
+            let req = RangeRequest {
+                key: cmp.key.clone(),
+                range_end: cmp.range_end.clone(),
+                keys_only: cmp.target != CompareTarget::Value,
+                ..Default::default()
+            };
+            let rows = root
+                .scan(&self.cipher, &req, visible_rev, ResponseHeader::default())?
+                .kvs;
+            let matches = if rows.is_empty() {
+                eval_single_compare(cmp, None)
             } else {
-                let req = RangeRequest {
-                    key: cmp.key.clone(),
-                    range_end: cmp.range_end.clone(),
-                    limit: 0,
-                    revision: visible_rev,
-                    serializable: true,
-                    keys_only: cmp.target != CompareTarget::Value,
-                    ..RangeRequest::default()
-                };
-                let range_resp = self.scan_table_at_revision(
-                    &tbl,
-                    &req,
-                    visible_rev,
-                    ResponseHeader::default(),
-                )?;
-                if range_resp.kvs.is_empty() {
-                    if !eval_single_compare(cmp, None) {
-                        return Ok(false);
-                    }
-                } else {
-                    for kv in &range_resp.kvs {
-                        if !eval_single_compare(cmp, Some(kv)) {
-                            return Ok(false);
-                        }
-                    }
-                }
+                rows.iter().all(|row| eval_single_compare(cmp, Some(row)))
+            };
+            if !matches {
+                return Ok(false);
             }
         }
         Ok(true)

@@ -25,7 +25,7 @@ use crate::proto::{
     LeaseKeepAliveRequest, LeaseKeepAliveResponse, LeaseTimeToLiveRequest, LeaseTimeToLiveResponse,
     MaintenanceStatus, RangeRequest, RangeResponse, WatchCreateRequest,
 };
-use crate::storage::{ChoCongestionController, RedbMvccEngine, RegionWal, StorageError};
+use crate::storage::{ChoCongestionController, MvccEngine, RegionWal, StorageError};
 
 use crate::raft::transport::{PeerClient, spawn_peer_server};
 use crate::raft::types::{
@@ -72,7 +72,7 @@ impl RaftNode {
     pub async fn start(
         cfg: RaftConfig,
         wal: Arc<RegionWal>,
-        mvcc: Arc<RedbMvccEngine>,
+        mvcc: Arc<MvccEngine>,
         congestion: Arc<ChoCongestionController>,
         tls: &RaftTlsMaterial,
         peer_udp_socket: std::net::UdpSocket,
@@ -203,7 +203,7 @@ impl RaftNode {
         Ok(())
     }
 
-    /// Gracefully stops background Raft loops and flushes WAL + `redb` durable state.
+    /// Gracefully stops background Raft loops and flushes the WAL and state image.
     ///
     /// # Errors
     ///
@@ -240,9 +240,9 @@ impl RaftNode {
         self.cfg.node_id
     }
 
-    /// Returns the underlying [`RedbMvccEngine`].
+    /// Returns the underlying [`MvccEngine`].
     #[must_use]
-    pub fn mvcc(&self) -> &Arc<RedbMvccEngine> {
+    pub fn mvcc(&self) -> &Arc<MvccEngine> {
         &self.machine.mvcc
     }
 
@@ -612,7 +612,7 @@ impl RaftNode {
         let term = self.current_term();
         let applied = self.machine.mvcc.applied_position().0;
         let is_learner = self.role() == RaftRole::Learner;
-        let redb_bytes = self.machine.mvcc.db_file_size();
+        let image_bytes = self.machine.mvcc.db_file_size();
         let wal_bytes = self.wal.approx_disk_bytes();
         let tel = self.congestion.telemetry();
         let mut errors = Vec::new();
@@ -630,13 +630,13 @@ impl RaftNode {
                 self.machine.mvcc.current_revision(),
             ),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            db_size: i64::try_from(redb_bytes.saturating_add(wal_bytes)).unwrap_or(i64::MAX),
+            db_size: i64::try_from(image_bytes.saturating_add(wal_bytes)).unwrap_or(i64::MAX),
             leader,
             raft_index: last_idx,
             raft_term: term,
             raft_applied_index: applied,
             errors,
-            db_size_in_use: i64::try_from(redb_bytes).unwrap_or(i64::MAX),
+            db_size_in_use: i64::try_from(image_bytes).unwrap_or(i64::MAX),
             is_learner,
         }
     }

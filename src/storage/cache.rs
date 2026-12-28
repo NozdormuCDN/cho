@@ -505,7 +505,7 @@ struct InFlightRange {
 }
 
 /// Singleflight read coalescer deduplicating concurrent identical `(key, range_end, revision, limit)`
-/// range scans against `redb`.
+/// range scans against the pinned state.
 #[derive(Debug, Default)]
 pub struct RangeSingleflight {
     flights: Mutex<HashMap<RangeFlightKey, Arc<InFlightRange>>>,
@@ -559,7 +559,7 @@ impl RangeSingleflight {
             loop {
                 let notified = flight.done.notified();
                 if let Some(res) = flight.result.lock().as_ref() {
-                    return res.clone().map_err(StorageError::Redb);
+                    return res.clone().map_err(StorageError::Integrity);
                 }
                 notified.await;
             }

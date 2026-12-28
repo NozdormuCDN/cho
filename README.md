@@ -33,7 +33,7 @@ cho ctl status
 
 ## Library
 
-Use the [Cargo features](Cargo.toml) to build the [client](src/client.rs) independently or embed [a server](src/server/mod.rs). The daemon uses mimalloc by default. [RegionWal](src/storage/wal.rs) persists the log. The [state machine](src/raft/state.rs) publishes MVCC revisions and [Watch events](src/raft/watch.rs). [Windlord](src/storage/congestion.rs) controls admission and compaction pacing. [Dredge](src/storage/mvcc/key.rs) handles key encoding.
+Use the [Cargo features](Cargo.toml) to build the [client](src/client.rs) independently or embed [a server](src/server/mod.rs). The daemon uses mimalloc by default. [RegionWal](src/storage/wal.rs) persists the log. The [state machine](src/raft/state.rs) publishes MVCC revisions and [Watch events](src/raft/watch.rs) from [versioned radix trees](src/storage/mvcc/index.rs). [Incremental snapshots](src/storage/mvcc/image.rs) retain durable versions across restarts. [Windlord](src/storage/congestion.rs) controls admission and compaction pacing. [Dredge](src/storage/mvcc/key.rs) handles key encoding.
 
 ## License
 

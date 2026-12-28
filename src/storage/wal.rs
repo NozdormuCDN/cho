@@ -14,10 +14,11 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::storage::congestion::ChoCongestionController;
-use crate::storage::error::StorageError;
+use crate::storage::{EncryptMode, StorageError, ValueCipher};
+use zeroize::Zeroizing;
 
 /// 4-byte magic prefix on every 28-byte WAL frame header.
-pub const WAL_MAGIC: [u8; 4] = *b"CHO2";
+pub const WAL_MAGIC: [u8; 4] = *b"CHO4";
 
 /// Exact byte size of every WAL record header (`28 B`).
 pub const WAL_HEADER_LEN: usize = 28;
@@ -28,6 +29,7 @@ pub const DEFAULT_WAL_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
 const RECORD_LOG_ENTRY: u8 = 1;
 const RECORD_HARD_STATE: u8 = 2;
 const RECORD_TRUNCATE_FROM: u8 = 3;
+const RECORD_SEALED_ENTRY: u8 = 4;
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -108,6 +110,33 @@ pub struct WalLogEntry {
     pub term: u64,
     /// Serialized `RaftCommand` payload bytes.
     pub payload: Vec<u8>,
+}
+
+impl WalLogEntry {
+    fn decode(
+        cipher: &ValueCipher,
+        kind: u8,
+        index: u64,
+        bytes: &[u8],
+    ) -> Result<Self, StorageError> {
+        let decoded: Self = match (kind, cipher.mode()) {
+            (RECORD_LOG_ENTRY, EncryptMode::None) => postcard::from_bytes(bytes)?,
+            (RECORD_SEALED_ENTRY, EncryptMode::SecretsOnly | EncryptMode::AllValues) => {
+                postcard::from_bytes(&cipher.open_bound(&index.to_le_bytes(), bytes)?)?
+            }
+            _ => {
+                return Err(StorageError::Integrity(
+                    "WAL encryption policy mismatch".to_owned(),
+                ));
+            }
+        };
+        if decoded.index != index {
+            return Err(StorageError::Integrity(
+                "WAL entry index mismatch".to_owned(),
+            ));
+        }
+        Ok(decoded)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +227,7 @@ pub struct RegionWal {
     dir: PathBuf,
     segment_size_bytes: u64,
     congestion: Arc<ChoCongestionController>,
+    cipher: Arc<ValueCipher>,
     index: RwLock<WalIndex>,
     writer: Mutex<WalWriterState>,
     #[cfg(test)]
@@ -215,6 +245,18 @@ impl RegionWal {
         dir: impl AsRef<Path>,
         segment_size_bytes: usize,
         congestion: Arc<ChoCongestionController>,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_cipher(dir, segment_size_bytes, congestion, Arc::default())
+    }
+
+    #[doc = "Opens a WAL with the local value key and a distinct log authentication domain."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects unreadable segments and mismatched encryption policies or keys."]
+    pub fn open_with_cipher(
+        dir: impl AsRef<Path>,
+        segment_size_bytes: usize,
+        congestion: Arc<ChoCongestionController>,
+        cipher: Arc<ValueCipher>,
     ) -> Result<Self, StorageError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(|source| StorageError::Io {
@@ -247,7 +289,7 @@ impl RegionWal {
             } else {
                 Recovery::Closed
             };
-            let valid_end = recover_segment(seg_id, &file_arc, &path, &mut index, mode)?;
+            let valid_end = recover_segment(seg_id, &file_arc, &path, &mut index, mode, &cipher)?;
             if matches!(mode, Recovery::RepairTail) {
                 file_arc.sync_data().map_err(|source| StorageError::Io {
                     path: path.clone(),
@@ -270,6 +312,7 @@ impl RegionWal {
             dir,
             segment_size_bytes: seg_size,
             congestion,
+            cipher,
             index: RwLock::new(index),
             #[cfg(test)]
             next_io: Mutex::default(),
@@ -367,7 +410,10 @@ impl RegionWal {
         let result = operation(&mut w);
         w.failed = matches!(
             &result,
-            Err(StorageError::Io { .. } | StorageError::Integrity(_) | StorageError::Postcard(_))
+            Err(StorageError::Io { .. }
+                | StorageError::Integrity(_)
+                | StorageError::Postcard(_)
+                | StorageError::Crypto(_))
         );
         result
     }
@@ -397,9 +443,18 @@ impl RegionWal {
             }
         }
         for entry in entries {
-            let encoded_payload = postcard::to_stdvec(entry)?;
+            let plain = postcard::to_stdvec(entry)?;
+            let (kind, encoded_payload) = if self.cipher.mode() == EncryptMode::None {
+                (RECORD_LOG_ENTRY, plain)
+            } else {
+                (
+                    RECORD_SEALED_ENTRY,
+                    self.cipher
+                        .seal_bound(&entry.index.to_le_bytes(), &Zeroizing::new(plain))?,
+                )
+            };
             let frame = encode_frame(
-                RECORD_LOG_ENTRY,
+                kind,
                 entry.index,
                 u32::try_from(entry.term & 0xFFFF_FFFF).unwrap_or(0),
                 &encoded_payload,
@@ -499,7 +554,7 @@ impl RegionWal {
         let Some(loc) = loc else {
             return Ok(None);
         };
-        let entry = read_and_verify_entry(&loc, &self.dir)?;
+        let entry = read_and_verify_entry(&loc, &self.dir, &self.cipher)?;
         Ok(Some(entry))
     }
 
@@ -527,7 +582,7 @@ impl RegionWal {
         let mut out = Vec::with_capacity(locs.len());
         let mut bytes_acc = 0usize;
         for (expected_idx, loc) in (start_index..).zip(locs) {
-            let entry = read_and_verify_entry(&loc, &self.dir)?;
+            let entry = read_and_verify_entry(&loc, &self.dir, &self.cipher)?;
             if entry.index != expected_idx {
                 return Err(StorageError::Integrity("gap in WAL".to_owned()));
             }
@@ -798,7 +853,11 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::R
     Ok(())
 }
 
-fn read_and_verify_entry(loc: &EntryLocation, dir: &Path) -> Result<WalLogEntry, StorageError> {
+fn read_and_verify_entry(
+    loc: &EntryLocation,
+    dir: &Path,
+    cipher: &ValueCipher,
+) -> Result<WalLogEntry, StorageError> {
     let total = loc.total_len as usize;
     if total < WAL_HEADER_LEN {
         return Err(StorageError::Integrity(
@@ -830,7 +889,10 @@ fn read_and_verify_entry(loc: &EntryLocation, dir: &Path) -> Result<WalLogEntry,
             "WAL payload length mismatch".to_owned(),
         ));
     }
-    Ok(postcard::from_bytes(&raw[WAL_HEADER_LEN..])?)
+    let index = u64::from_le_bytes([
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+    ]);
+    WalLogEntry::decode(cipher, raw[8], index, &raw[WAL_HEADER_LEN..])
 }
 
 #[derive(Clone, Copy)]
@@ -846,6 +908,7 @@ pub(crate) fn verify_checkpoint(
     dir: &Path,
     index: u64,
     term: u64,
+    cipher: &ValueCipher,
     check_command: fn(&[u8]) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     let mut segments = list_segment_ids(dir)?;
@@ -863,6 +926,7 @@ pub(crate) fn verify_checkpoint(
             &path,
             &mut wal,
             Recovery::Verify(check_command),
+            cipher,
         )?;
     }
     wal.recover()?;
@@ -882,6 +946,7 @@ fn recover_segment(
     path: &Path,
     wal: &mut WalIndex,
     mode: Recovery,
+    cipher: &ValueCipher,
 ) -> Result<u64, StorageError> {
     let io_error = |source| StorageError::Io {
         path: path.to_owned(),
@@ -944,14 +1009,11 @@ fn recover_segment(
         }
 
         match kind {
-            RECORD_LOG_ENTRY => {
-                let decoded = postcard::from_bytes::<WalLogEntry>(&payload)?;
+            RECORD_LOG_ENTRY | RECORD_SEALED_ENTRY => {
+                let decoded = WalLogEntry::decode(cipher, kind, index_or_term, &payload)?;
                 #[cfg(feature = "server")]
                 if let Recovery::Verify(check_command) = mode {
                     check_command(&decoded.payload)?;
-                }
-                if decoded.index != index_or_term {
-                    return Err(StorageError::Integrity("WAL index mismatch".to_owned()));
                 }
                 wal.entries.insert(
                     decoded.index,
@@ -1006,8 +1068,30 @@ mod tests {
     }
 
     #[test]
+    fn wal_recovery_and_replication_open_only_local_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |key| {
+            let cipher = ValueCipher::new(EncryptMode::SecretsOnly, Some(&[key; 32])).unwrap();
+            RegionWal::open_with_cipher(dir.path(), 4096, Arc::default(), Arc::new(cipher))
+        };
+        let wal = open(8).unwrap();
+        wal.append_and_sync(&[entry(1), entry(2)], Some(state(2)))
+            .unwrap();
+        assert_eq!(
+            wal.read_range(1, 2, 8192).unwrap(),
+            vec![entry(1), entry(2)]
+        );
+        drop(wal);
+        assert!(open(9).is_err());
+        assert!(RegionWal::open(dir.path(), 4096, Arc::default()).is_err());
+        let recovered = open(8).unwrap();
+        assert_eq!(recovered.read_entry(1).unwrap(), Some(entry(1)));
+        assert_eq!(recovered.hard_state(), state(2));
+    }
+
+    #[test]
     fn wal_epoch_mismatch_on_last_segment_keeps_its_bytes_intact() {
-        for magic in [b"CHOW", b"CHO3", b"CHO9"] {
+        for magic in [b"CHOW", b"CHO2", b"CHO3", b"CHO9"] {
             let dir = tempfile::tempdir().unwrap();
             let open = || RegionWal::open(dir.path(), 4096, Arc::default());
             let wal = open().unwrap();
@@ -1049,9 +1133,9 @@ mod tests {
         };
         wal.append_and_sync(&[entry(1)], Some(progress)).unwrap();
         drop(wal);
-        verify_checkpoint(dir.path(), 9, 3, |_| Ok(())).unwrap();
-        assert!(verify_checkpoint(dir.path(), 9, 2, |_| Ok(())).is_err());
-        assert!(verify_checkpoint(dir.path(), 1, 3, |_| Ok(())).is_err());
+        verify_checkpoint(dir.path(), 9, 3, &ValueCipher::default(), |_| Ok(())).unwrap();
+        assert!(verify_checkpoint(dir.path(), 9, 2, &ValueCipher::default(), |_| Ok(())).is_err());
+        assert!(verify_checkpoint(dir.path(), 1, 3, &ValueCipher::default(), |_| Ok(())).is_err());
     }
 
     #[test]

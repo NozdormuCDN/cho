@@ -10,22 +10,20 @@ use super::log::{RaftTypes, id};
 use super::node::lease::Leases;
 use super::{AppliedOutcome, RaftCommand, WatchHub};
 use crate::proto::ChoWireError;
-use crate::storage::{
-    MvccSnapshotData, RedbMvccEngine, StorageError, mvcc::Membership, wal::LogId,
-};
+use crate::storage::{MvccEngine, MvccSnapshotData, StorageError, mvcc::Membership, wal::LogId};
 
 pub(super) type Snapshot = SnapshotOf<RaftTypes, Image>;
 pub(super) type Meta = SnapshotMetaOf<RaftTypes>;
 
 pub(super) enum Image {
-    Pinned(Arc<RedbMvccEngine>, redb::ReadTransaction),
+    Pinned(crate::storage::mvcc::Root, Arc<crate::storage::ValueCipher>),
     Received(MvccSnapshotData),
 }
 
 impl Image {
     pub(super) fn export(self) -> io::Result<MvccSnapshotData> {
         match self {
-            Self::Pinned(db, txn) => db.export_pinned(&txn).map_err(io::Error::other),
+            Self::Pinned(root, cipher) => root.export(&cipher).map_err(io::Error::other),
             Self::Received(snap) => Ok(snap),
         }
     }
@@ -34,7 +32,7 @@ impl Image {
 #[derive(Clone)]
 pub(super) struct Machine {
     member: u64,
-    pub(super) mvcc: Arc<RedbMvccEngine>,
+    pub(super) mvcc: Arc<MvccEngine>,
     pub(super) leases: Arc<Mutex<Leases>>,
     pub(super) watch_hub: Arc<WatchHub>,
 }
@@ -42,7 +40,7 @@ pub(super) struct Machine {
 impl Machine {
     pub(super) fn open(
         member: u64,
-        mvcc: Arc<RedbMvccEngine>,
+        mvcc: Arc<MvccEngine>,
         capacity: usize,
     ) -> Result<Self, StorageError> {
         let leases = Leases::restore(member, mvcc.list_leases()?);
@@ -62,10 +60,6 @@ impl Machine {
         cmd: RaftCommand,
     ) -> Result<AppliedOutcome, StorageError> {
         let (outcome, events) = match cmd {
-            RaftCommand::Noop => {
-                self.mvcc.apply_meta_only(index, term, None)?;
-                return Ok(AppliedOutcome::Noop);
-            }
             RaftCommand::Put(req) => {
                 let (resp, events) = self.mvcc.apply_put(index, term, self.member, &req)?;
                 (AppliedOutcome::Put(resp), events)
@@ -125,7 +119,10 @@ impl Machine {
         let term = log.leader_id.term;
         let outcome = match entry.payload {
             EntryPayload::Normal(command) => self.apply_command(index, term, command),
-            EntryPayload::Blank => self.apply_command(index, term, RaftCommand::Noop),
+            EntryPayload::Blank => self
+                .mvcc
+                .apply_meta_only(index, term, None)
+                .map(|()| AppliedOutcome::Noop),
             EntryPayload::Membership(membership) => {
                 let stored = Membership::new(Some(log), membership);
                 self.mvcc
@@ -158,13 +155,7 @@ impl RaftStateMachine<RaftTypes> for Machine {
     type SnapshotBuilder = Self;
 
     async fn applied_state(&mut self) -> io::Result<(Option<LogId>, Membership)> {
-        let (_, meta, members) = self.mvcc.pin().map_err(io::Error::other)?;
-        Ok((
-            meta.applied_log_index
-                .checked_sub(1)
-                .map(|i| id(meta.applied_log_term, i)),
-            members,
-        ))
+        Ok(self.mvcc.applied_state())
     }
 
     async fn apply<S>(&mut self, entries: S) -> io::Result<()>
@@ -230,18 +221,14 @@ impl RaftSnapshotBuilder<RaftTypes> for Machine {
     async fn build_snapshot(&mut self) -> io::Result<Snapshot> {
         let db = self.mvcc.clone();
         tokio::task::spawn_blocking(move || {
-            let (txn, meta, last_membership) = db.pin().map_err(io::Error::other)?;
-            db.flush_durable().map_err(io::Error::other)?;
-            let last_log_id = meta
-                .applied_log_index
-                .checked_sub(1)
-                .map(|i| id(meta.applied_log_term, i));
+            let root = db.checkpoint().map_err(io::Error::other)?;
+            let (last_log_id, last_membership) = root.applied_state();
             Ok(Snapshot {
                 meta: Meta {
                     last_log_id,
                     last_membership,
                 },
-                snapshot: Image::Pinned(db, txn),
+                snapshot: Image::Pinned(root, db.cipher().clone()),
             })
         })
         .await

@@ -15,8 +15,6 @@ pub use openraft::ServerState as RaftRole;
 /// Replicated state-machine command stored inside a [`crate::storage::WalLogEntry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RaftCommand {
-    /// Term barrier appended upon Leader election (does **not** increment MVCC `current_revision`).
-    Noop,
     /// MVCC `Put` write.
     Put(PutRequest),
     /// MVCC `DeleteRange` write.
@@ -116,7 +114,7 @@ pub struct RaftConfig {
     pub heartbeat_interval: Duration,
     /// Applied log entries threshold before compacting old WAL segments via snapshot floor.
     pub snapshot_threshold_entries: u64,
-    /// In-memory `WatchHub` broadcast ring capacity before falling back to `REV_INDEX` disk catch-up.
+    /// In-memory `WatchHub` broadcast ring capacity before falling back to retained history.
     pub watch_broadcast_capacity: usize,
     /// Maximum number of `AppendEntries` batches concurrently pipelined per peer QUIC stream.
     pub max_pipeline_inflight: usize,

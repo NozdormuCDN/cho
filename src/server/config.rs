@@ -14,8 +14,33 @@ use aws_lc_rs::rand::fill as rand_fill;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub(super) const MVCC_FILE: &str = "mvcc.redb";
+pub(super) const MVCC_FILE: &str = "mvcc.manifest";
 pub(super) const WAL_DIR: &str = "wal";
+
+pub(super) fn is_fresh_volume(dir: &Path) -> Result<bool, ChoError> {
+    if !dir.try_exists()? {
+        return Ok(true);
+    }
+    let manifest = dir.join(MVCC_FILE).try_exists()?;
+    let wal = dir.join(WAL_DIR).try_exists()?;
+    if manifest != wal || dir.join("mvcc.redb").try_exists()? {
+        return Err(ChoError::Config(
+            "incompatible or incomplete Cho volume".to_owned(),
+        ));
+    }
+    if !manifest {
+        for entry in fs::read_dir(dir)? {
+            if entry?
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(MVCC_FILE.as_bytes())
+            {
+                return Err(ChoError::Config("missing Cho manifest".to_owned()));
+            }
+        }
+    }
+    Ok(!manifest)
+}
 
 /// Top-level error returned by `cho` node lifecycle and CLI operations.
 #[derive(Debug, thiserror::Error)]
@@ -96,7 +121,7 @@ pub struct ChoNodeConfig {
     pub name: String,
     /// Deterministic cluster ID.
     pub cluster_id: u64,
-    /// Data directory containing `wal/` segments and `mvcc.redb`.
+    /// Data directory containing `wal/` segments and `mvcc.manifest`.
     pub data_dir: PathBuf,
     /// Bind address for `:2379` `etcd v3` mTLS gRPC and `/cho.v1.Fast/*` mTLS H2 fast-path.
     pub grpc_listen_addr: SocketAddr,
@@ -114,7 +139,7 @@ pub struct ChoNodeConfig {
     pub join_as_learner: bool,
     /// Mandatory mTLS credentials for `:2379` client verification and `:2380` peer transport.
     pub tls: ChoTlsConfig,
-    /// At-rest `AES-256-GCM` envelope encryption policy for `redb`.
+    /// At-rest `AES-256-GCM` envelope encryption policy for the state image and command log.
     pub encrypt_mode: EncryptMode,
     /// Optional 32-byte `AES-256-GCM` encryption key (required unless `encrypt_mode == EncryptMode::None`).
     pub encryption_key: Option<[u8; 32]>,
@@ -122,9 +147,11 @@ pub struct ChoNodeConfig {
     pub wal_segment_size_bytes: usize,
     /// L1 `S3-FIFO` plaintext cache maximum byte capacity.
     pub l1_cache_max_bytes: usize,
+    #[doc = "Page durable historical values in from immutable segments."]
+    pub spill_history: bool,
     /// L1 `S3-FIFO` plaintext cache maximum entry count.
     pub l1_cache_max_entries: usize,
-    /// `WatchHub` in-memory broadcast capacity before falling back to `REV_INDEX` disk replay.
+    /// `WatchHub` in-memory broadcast capacity before falling back to retained history replay.
     pub watch_broadcast_capacity: usize,
     /// Minimum randomized Raft election timeout.
     pub election_timeout_min: Duration,
@@ -162,7 +189,8 @@ impl ChoNodeConfig {
             encrypt_mode: EncryptMode::None,
             encryption_key: None,
             wal_segment_size_bytes: DEFAULT_WAL_SEGMENT_BYTES,
-            l1_cache_max_bytes: 32 * 1024 * 1024,
+            l1_cache_max_bytes: 0,
+            spill_history: false,
             l1_cache_max_entries: 16_384,
             watch_broadcast_capacity: 1_024,
             election_timeout_min: Duration::from_millis(250),
@@ -199,7 +227,7 @@ pub struct ChoDaemonToml {
     /// Deterministic cluster ID.
     #[serde(default = "default_cluster_id")]
     pub cluster_id: u64,
-    /// Persistent WAL + `redb` directory (defaults to `/var/lib/cho`).
+    /// Persistent volume directory (defaults to `/var/lib/cho`).
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     /// `:2379` `etcd v3` mTLS gRPC & fast-path listen address.
@@ -247,9 +275,12 @@ pub struct ChoDaemonToml {
     /// Pre-allocated WAL region size in bytes (`32 MiB` default).
     #[serde(default = "default_wal_region_bytes", alias = "wal_region_bytes")]
     pub wal_segment_size_bytes: usize,
-    /// L1 `S3-FIFO` cache maximum byte capacity (`128 MiB` default).
-    #[serde(default = "default_l1_cache_bytes")]
+    #[doc = "Optional L1 plaintext cache capacity in bytes."]
+    #[serde(default)]
     pub l1_cache_max_bytes: usize,
+    #[doc = "Page durable historical values in from immutable segments."]
+    #[serde(default)]
+    pub spill_history: bool,
     /// `windlord::prob` fixed-point tick scale (`10` = `100 ns/tick`).
     #[serde(default = "default_prob_tick_scale")]
     pub prob_tick_scale: u32,
@@ -285,9 +316,6 @@ const fn default_true() -> bool {
 }
 const fn default_wal_region_bytes() -> usize {
     DEFAULT_WAL_SEGMENT_BYTES
-}
-const fn default_l1_cache_bytes() -> usize {
-    128 * 1024 * 1024
 }
 const fn default_prob_tick_scale() -> u32 {
     10
@@ -327,8 +355,7 @@ impl ChoDaemonToml {
     /// Returns [`ChoError`] if TLS files cannot be read or KEK loading/generation fails.
     pub fn into_node_config(self) -> Result<ChoNodeConfig, ChoError> {
         let tls = ChoTlsConfig::from_pem_files(&self.ca_file, &self.cert_file, &self.key_file)?;
-        let fresh = !self.data_dir.join(MVCC_FILE).try_exists()?
-            && !self.data_dir.join(WAL_DIR).try_exists()?;
+        let fresh = is_fresh_volume(&self.data_dir)?;
         let (encrypt_mode, encryption_key) = self.encryption(fresh && self.auto_generate_kek)?;
 
         let resolved_name = self
@@ -374,6 +401,7 @@ impl ChoDaemonToml {
         cfg.encryption_key = encryption_key;
         cfg.wal_segment_size_bytes = self.wal_segment_size_bytes;
         cfg.l1_cache_max_bytes = self.l1_cache_max_bytes;
+        cfg.spill_history = self.spill_history;
         cfg.max_pipeline_inflight = self.max_pipeline_inflight;
         cfg.peer_max_window_bytes = self.peer_max_window_bytes;
         Ok(cfg)

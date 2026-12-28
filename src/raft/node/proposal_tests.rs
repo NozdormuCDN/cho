@@ -17,7 +17,7 @@ async fn follower_persistence_failures_cannot_acknowledge_votes_or_appends() {
             let wal =
                 Arc::new(RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap());
             let db = Arc::new(
-                RedbMvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default())
+                MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default())
                     .unwrap(),
             );
             let node = RaftNode::start(
@@ -122,7 +122,11 @@ async fn persistence_failure_aborts_waiters_and_prevents_later_writes() {
         .await
         .unwrap();
         assert_eq!(node.mvcc().current_revision(), 1);
-        assert!(node.propose_command(RaftCommand::Noop).await.is_err());
+        assert!(
+            node.propose_command(RaftCommand::Put(PutRequest::new(vec![1], vec![2])))
+                .await
+                .is_err()
+        );
         assert!(node.shutdown().await.is_err());
     }
 }

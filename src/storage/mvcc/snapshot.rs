@@ -1,435 +1,332 @@
+use super::image::Envelope;
+use super::index::Identity;
+use super::key::index_key;
 use super::{
-    CacheChange, CommittedWatchBatch, KEY_REVS_TABLE, KeyValue, LEASES_TABLE, META_MEMBERS_KEY,
-    META_TABLE, Membership, MvccSnapshotData, PersistedMeta, REV_INDEX_TABLE, RedbMvccEngine,
-    SnapshotKeyVersion, StorageError, StoredPrevRecord, StoredRevEvent, StoredVersionRecord,
-    WatchEvent, WatchEventKind, decode_composite_key, encode_composite_key,
+    Change, CommittedWatchBatch, Membership, MvccEngine, MvccSnapshotData, PersistedMeta, Root,
+    SnapshotKeyVersion, StorageError, StoredLease, ValueCipher, Version,
 };
-use redb::{Durability, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
-use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
-impl From<KeyValue> for SnapshotKeyVersion {
-    fn from(kv: KeyValue) -> Self {
-        Self {
-            key: kv.key,
-            create_revision: kv.create_revision,
-            mod_revision: kv.mod_revision,
-            version: kv.version,
-            lease: kv.lease,
-            is_tombstone: kv.version == 0,
-            plaintext_value: kv.value,
-        }
-    }
+pub(super) struct Restore {
+    root: Root,
+    expected: u64,
+    pending: Vec<Change>,
 }
 
-impl RedbMvccEngine {
-    /// Replays committed watch batches from `REV_INDEX` in `[start_rev_inclusive ..= end_rev_inclusive]`
-    /// for `WatchHub` historical catch-up and `RecvError::Lagged` fallback.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError::Compacted`] if `start_rev_inclusive < compacted_revision`, or
-    /// [`StorageError`] on `redb`/AEAD failure.
-    pub fn changes_in_revision_range(
-        &self,
-        start_rev_inclusive: u64,
-        end_rev_inclusive: u64,
-    ) -> Result<Vec<CommittedWatchBatch>, StorageError> {
-        if start_rev_inclusive == 0 || start_rev_inclusive > end_rev_inclusive {
-            return Ok(Vec::new());
+impl Restore {
+    pub(super) fn new(
+        meta: PersistedMeta,
+        members: Membership,
+        leases: Vec<StoredLease>,
+    ) -> Result<Self, StorageError> {
+        if meta.current_revision == 0
+            || meta.current_revision > i64::MAX.cast_unsigned()
+            || meta.compacted_revision > meta.current_revision
+        {
+            return Err(StorageError::Integrity(
+                "invalid snapshot revision".to_owned(),
+            ));
         }
-        let rtxn = self
-            .db
-            .begin_read()
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let meta_tbl = rtxn
-            .open_table(META_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let meta = PersistedMeta::read(&meta_tbl)?;
-        if start_rev_inclusive < meta.compacted_revision {
-            return Err(StorageError::Compacted {
-                compact_revision: meta.compacted_revision,
-            });
+        if members.log_id().is_some_and(|log| {
+            log.index >= meta.applied_log_index || log.leader_id.term > meta.applied_log_term
+        }) || members.nodes().any(|(&id, _)| id == 0)
+        {
+            return Err(StorageError::Integrity(
+                "invalid snapshot membership".to_owned(),
+            ));
         }
-        let mut batches = Vec::new();
-        self.read_history(
-            &rtxn,
-            start_rev_inclusive,
-            end_rev_inclusive.min(meta.current_revision),
-            |batch| batches.push(batch),
-        )?;
-        Ok(batches)
+        let mut root = Root {
+            meta,
+            members: Arc::new(members),
+            ..Root::default()
+        };
+        for lease in leases {
+            if lease.id <= 0
+                || lease.granted_ttl <= 0
+                || lease.grant_index > meta.applied_log_index
+                || Arc::make_mut(&mut root.leases)
+                    .insert(lease.id, Arc::new(lease))
+                    .is_some()
+            {
+                return Err(StorageError::Integrity("invalid snapshot lease".to_owned()));
+            }
+        }
+        Ok(Self {
+            root,
+            expected: meta.compacted_revision.max(2),
+            pending: Vec::new(),
+        })
     }
 
-    fn read_history(
-        &self,
-        rtxn: &ReadTransaction,
-        start: u64,
-        end: u64,
-        mut emit: impl FnMut(CommittedWatchBatch),
-    ) -> Result<(), StorageError> {
-        let mut expected = start.max(2);
-        if expected > end {
-            return Ok(());
-        }
-        let rev_tbl = rtxn
-            .open_table(REV_INDEX_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-
-        for item in rev_tbl
-            .range(expected..=end)
-            .map_err(|e| StorageError::Redb(e.to_string()))?
-        {
-            let (rk, rv) = item.map_err(|e| StorageError::Redb(e.to_string()))?;
-            let rev = rk.value();
-            let stored_events: Vec<StoredRevEvent> = postcard::from_bytes(rv.value())?;
-            if rev != expected
-                || stored_events.is_empty()
-                || stored_events.iter().any(|event| event.mod_revision != rev)
-            {
-                return Err(StorageError::Integrity(format!(
-                    "invalid watch history at revision {expected}"
-                )));
-            }
-            expected += 1;
-            let mut events = Vec::with_capacity(stored_events.len());
-            for sev in stored_events {
-                let value = if sev.kind == WatchEventKind::Delete {
-                    Vec::new()
-                } else {
-                    (*self
-                        .cipher
-                        .open(&sev.key, sev.mod_revision, &sev.envelope_value)?)
-                    .clone()
-                };
-                let prev_kv = if let Some(prev) = sev.prev {
-                    let pval =
-                        (*self
-                            .cipher
-                            .open(&sev.key, prev.mod_revision, &prev.envelope_value)?)
-                        .clone();
-                    Some(KeyValue {
-                        key: sev.key.clone(),
-                        create_revision: prev.create_revision,
-                        mod_revision: prev.mod_revision,
-                        version: prev.version,
-                        value: pval,
-                        lease: prev.lease,
-                    })
-                } else {
-                    None
-                };
-                events.push(WatchEvent {
-                    kind: sev.kind,
-                    kv: KeyValue {
-                        key: sev.key,
-                        create_revision: sev.create_revision,
-                        mod_revision: sev.mod_revision,
-                        version: sev.version,
-                        value,
-                        lease: sev.lease,
-                    },
-                    prev_kv,
-                });
-            }
-            emit(CommittedWatchBatch {
-                revision: rev,
-                events,
-            });
-        }
-        if expected <= end {
-            return Err(StorageError::Integrity(format!(
-                "watch history ends before revision {expected}"
-            )));
+    fn finish_revision(&mut self) -> Result<(), StorageError> {
+        if !self.pending.is_empty() {
+            self.root
+                .record(self.expected, std::mem::take(&mut self.pending))?;
+            self.expected += 1;
         }
         Ok(())
     }
 
-    /// Exports a consistent [`MvccSnapshotData`] snapshot of the entire MVCC state machine.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] on `redb` read or decryption error.
-    pub fn export_snapshot(&self) -> Result<MvccSnapshotData, StorageError> {
-        let (txn, _, _) = self.pin()?;
-        self.export_pinned(&txn)
-    }
-
-    pub(crate) fn pin(&self) -> Result<(ReadTransaction, PersistedMeta, Membership), StorageError> {
-        let rtxn = self
-            .db
-            .begin_read()
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let (meta, membership) = Self::snapshot_meta(&rtxn)?;
-        Ok((rtxn, meta, membership))
-    }
-
-    fn snapshot_meta(txn: &ReadTransaction) -> Result<(PersistedMeta, Membership), StorageError> {
-        let table = txn
-            .open_table(META_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let meta = PersistedMeta::read(&table)?;
-        let members = table
-            .get(META_MEMBERS_KEY)
-            .map_err(|e| StorageError::Redb(e.to_string()))?
-            .map(|g| postcard::from_bytes(g.value()))
-            .transpose()?
-            .unwrap_or_default();
-        Ok((meta, members))
-    }
-
-    pub(crate) fn export_pinned(
-        &self,
-        rtxn: &ReadTransaction,
-    ) -> Result<MvccSnapshotData, StorageError> {
-        let (meta, members) = Self::snapshot_meta(rtxn)?;
-        let lease_tbl = rtxn
-            .open_table(LEASES_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let mut leases = Vec::new();
-        for item in lease_tbl
-            .iter()
-            .map_err(|e| StorageError::Redb(e.to_string()))?
+    pub(super) fn push(&mut self, row: Arc<Version>) -> Result<(), StorageError> {
+        let m = &row.meta;
+        let rev = m.mod_revision;
+        let head = self.root.meta.current_revision;
+        if m.key.is_empty()
+            || rev < 2
+            || rev > head
+            || m.create_revision > rev
+            || (m.version == 0 && (m.lease != 0 || m.create_revision != 0))
+            || (m.version != 0 && m.create_revision < 2)
         {
-            let (_k, v) = item.map_err(|e| StorageError::Redb(e.to_string()))?;
-            leases.push(postcard::from_bytes(v.value())?);
+            return Err(StorageError::Integrity(
+                "invalid snapshot record".to_owned(),
+            ));
         }
-
-        let floor = meta.compacted_revision.max(2);
-        let mut anchors = BTreeMap::new();
-        if floor > 2 {
-            let key_tbl = rtxn
-                .open_table(KEY_REVS_TABLE)
-                .map_err(|e| StorageError::Redb(e.to_string()))?;
-            for item in key_tbl
-                .iter()
-                .map_err(|e| StorageError::Redb(e.to_string()))?
+        let prior = self.root.keys.get(&index_key(&m.key), 0);
+        if prior.as_ref().is_some_and(|(_, _, ts)| *ts >= rev) {
+            return Err(StorageError::Integrity("unordered key versions".to_owned()));
+        }
+        let previous = prior
+            .map(|(row, _, _)| row)
+            .filter(|row| row.meta.version != 0);
+        let floor = self.root.meta.compacted_revision.max(2);
+        if rev < floor {
+            if self.expected != floor
+                || !self.pending.is_empty()
+                || previous.is_some()
+                || m.version == 0
             {
-                let (ck, cv) = item.map_err(|e| StorageError::Redb(e.to_string()))?;
-                let (key, mod_revision) = decode_composite_key(ck.value())?;
-                if mod_revision >= floor || anchors.contains_key(&key) {
-                    continue;
+                return Err(StorageError::Integrity(
+                    "invalid compaction anchor".to_owned(),
+                ));
+            }
+            return self.root.insert(row);
+        }
+        if rev > self.expected {
+            self.finish_revision()?;
+        }
+        let valid = match &previous {
+            Some(last) => {
+                m.version == 0
+                    || (last.meta.version.checked_add(1) == Some(m.version)
+                        && last.meta.create_revision == m.create_revision)
+            }
+            None => m.version == 1 && m.create_revision == rev,
+        };
+        if rev != self.expected || !valid {
+            return Err(StorageError::Integrity(format!(
+                "invalid event at revision {rev}"
+            )));
+        }
+        if let Some(last) = &previous {
+            last.envelope.cool();
+        }
+        self.root.insert(row.clone())?;
+        self.pending.push(Change {
+            current: row,
+            previous,
+        });
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<Root, StorageError> {
+        self.finish_revision()?;
+        if self.expected != self.root.meta.current_revision + 1 {
+            return Err(StorageError::Integrity(
+                "incomplete snapshot history".to_owned(),
+            ));
+        }
+        let mut attached = 0;
+        for (_, row, _, _) in &self.root.keys {
+            if row.meta.lease != 0 {
+                if !self
+                    .root
+                    .leases
+                    .get(&row.meta.lease)
+                    .is_some_and(|l| l.attached_keys.contains(&row.meta.key))
+                {
+                    return Err(StorageError::Integrity(
+                        "missing lease attachment".to_owned(),
+                    ));
                 }
-                let rec: StoredVersionRecord = postcard::from_bytes(cv.value())?;
-                let anchor = if rec.is_tombstone {
-                    None
-                } else {
-                    Some(SnapshotKeyVersion {
-                        plaintext_value: self
-                            .cipher
-                            .open(&key, mod_revision, &rec.envelope_value)?
-                            .to_vec(),
-                        key: key.clone(),
-                        create_revision: rec.create_revision,
-                        mod_revision,
-                        version: rec.version,
-                        lease: rec.lease,
-                        is_tombstone: false,
-                    })
-                };
-                anchors.insert(key, anchor);
+                attached += 1;
             }
         }
-        let mut key_versions = Vec::new();
-        self.read_history(rtxn, floor, meta.current_revision, |batch| {
-            for event in batch.events {
-                if let Some(prev) = event.prev_kv
-                    && prev.mod_revision < floor
-                {
-                    anchors.insert(prev.key.clone(), Some(prev.into()));
+        if self
+            .root
+            .leases
+            .values()
+            .map(|l| l.attached_keys.len())
+            .sum::<usize>()
+            != attached
+        {
+            return Err(StorageError::Integrity(
+                "dangling lease attachment".to_owned(),
+            ));
+        }
+        Ok(self.root)
+    }
+}
+
+impl Root {
+    pub(super) fn visit_image(
+        &self,
+        start: u64,
+        end: u64,
+        mut emit: impl FnMut(&Arc<Version>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let floor = self.meta.compacted_revision.max(2);
+        if start == floor && floor > 2 {
+            for (_, row, _, _) in self.keys.scan_at_ts(.., floor - 1) {
+                if row.meta.version != 0 {
+                    emit(row)?;
                 }
-                key_versions.push(event.kv.into());
             }
-        })?;
-        key_versions.extend(anchors.into_values().flatten());
-        key_versions.sort_by_key(|version| version.mod_revision);
+        }
+        for revision in start..=end {
+            for event in &*self.batch(revision)?.events {
+                emit(&event.current)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn export(&self, cipher: &ValueCipher) -> Result<MvccSnapshotData, StorageError> {
+        let mut key_versions = Vec::new();
+        self.visit_image(
+            self.meta.compacted_revision.max(2),
+            self.meta.current_revision,
+            |row| {
+                let kv = row.project(cipher, true)?;
+                key_versions.push(SnapshotKeyVersion {
+                    key: kv.key,
+                    create_revision: kv.create_revision,
+                    mod_revision: kv.mod_revision,
+                    version: kv.version,
+                    lease: kv.lease,
+                    is_tombstone: kv.version == 0,
+                    plaintext_value: kv.value,
+                });
+                Ok(())
+            },
+        )?;
+        key_versions.sort_by_key(|row| row.mod_revision);
         Ok(MvccSnapshotData {
-            cluster_id: meta.cluster_id,
-            last_included_index: meta.applied_log_index,
-            last_included_term: meta.applied_log_term,
-            current_revision: meta.current_revision,
-            compacted_revision: meta.compacted_revision,
-            members,
-            leases,
+            cluster_id: self.meta.cluster_id,
+            last_included_index: self.meta.applied_log_index,
+            last_included_term: self.meta.applied_log_term,
+            current_revision: self.meta.current_revision,
+            compacted_revision: self.meta.compacted_revision,
+            members: self.members.as_ref().clone(),
+            leases: self
+                .leases
+                .values()
+                .map(|lease| (**lease).clone())
+                .collect(),
             key_versions,
         })
     }
+}
 
-    /// Atomically replaces the MVCC state machine with `snap` (re-encrypting values under this
-    /// node's local [`ValueCipher`], clearing `ShardedS3Fifo`, and committing durably).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] on `redb` transaction or cipher failure.
+impl MvccEngine {
+    #[doc = "Pins retained Watch batches through the requested revision."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects compacted or missing history."]
+    pub fn changes_in_revision_range(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<CommittedWatchBatch>, StorageError> {
+        if start == 0 || start > end {
+            return Ok(Vec::new());
+        }
+        let root = self.root.read().clone();
+        if start < root.meta.compacted_revision {
+            return Err(StorageError::Compacted {
+                compact_revision: root.meta.compacted_revision,
+            });
+        }
+        (start.max(2)..=end.min(root.meta.current_revision))
+            .map(|r| root.batch(r))
+            .collect()
+    }
+
+    #[doc = "Exports a portable snapshot from one pinned root."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects unreadable or unauthenticated data."]
+    pub fn export_snapshot(&self) -> Result<MvccSnapshotData, StorageError> {
+        let root = self.root.read().clone();
+        root.export(&self.cipher)
+    }
+
+    #[doc = "Validates a peer image and publishes it under the receiving member's key."]
+    #[doc = "# Errors"]
+    #[doc = "Rejects stale and inconsistent images or a failed manifest sync."]
     pub fn install_snapshot(&self, snap: &MvccSnapshotData) -> Result<(), StorageError> {
-        let mut committed = self.write_gate.lock();
-        if snap.cluster_id != committed.cluster_id
-            || snap.last_included_index < committed.applied_log_index
-            || snap.last_included_term < committed.applied_log_term
-            || snap.current_revision < committed.current_revision
-            || snap.compacted_revision < committed.compacted_revision
-            || snap.compacted_revision > snap.current_revision
+        let mut images = self.images.lock();
+        let mut current = self.root.write();
+        let local = current.meta;
+        if snap.cluster_id != local.cluster_id
+            || snap.last_included_index < local.applied_log_index
+            || snap.last_included_term < local.applied_log_term
+            || snap.current_revision < local.current_revision
+            || snap.compacted_revision < local.compacted_revision
         {
             return Err(StorageError::Integrity(
                 "incompatible or stale MVCC snapshot".to_owned(),
             ));
         }
-        if snap.last_included_index == committed.applied_log_index
-            && committed.applied_log_index != 0
-        {
-            if snap.last_included_term != committed.applied_log_term
-                || snap.current_revision != committed.current_revision
-                || snap.members != self.load_persisted_members()?.unwrap_or_default()
-            {
+        if snap.last_included_index == local.applied_log_index && local.applied_log_index != 0 {
+            if current.export(&self.cipher)? != *snap {
                 return Err(StorageError::Integrity(
                     "conflicting snapshot at applied index".to_owned(),
                 ));
             }
             return Ok(());
         }
-        let mut wtxn = self
-            .db
-            .begin_write()
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        wtxn.set_durability(Durability::Immediate)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-
-        wtxn.delete_table(KEY_REVS_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        wtxn.delete_table(REV_INDEX_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        wtxn.delete_table(LEASES_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-
-        {
-            let mut lease_tbl = wtxn
-                .open_table(LEASES_TABLE)
-                .map_err(|e| StorageError::Redb(e.to_string()))?;
-            for lease in &snap.leases {
-                let enc = postcard::to_stdvec(lease)?;
-                lease_tbl
-                    .insert(lease.id, enc.as_slice())
-                    .map_err(|e| StorageError::Redb(e.to_string()))?;
-            }
-        }
-
-        {
-            let mut meta_tbl = wtxn
-                .open_table(META_TABLE)
-                .map_err(|e| StorageError::Redb(e.to_string()))?;
-            let enc_members = postcard::to_stdvec(&snap.members)?;
-            meta_tbl
-                .insert(META_MEMBERS_KEY, enc_members.as_slice())
-                .map_err(|e| StorageError::Redb(e.to_string()))?;
-        }
-
-        self.restore_versions(&wtxn, snap)?;
         let meta = PersistedMeta {
             cluster_id: snap.cluster_id,
-            current_revision: snap.current_revision,
-            compacted_revision: snap.compacted_revision,
-            pruned_up_to_revision: snap.compacted_revision,
             applied_log_index: snap.last_included_index,
             applied_log_term: snap.last_included_term,
+            current_revision: snap.current_revision,
+            compacted_revision: snap.compacted_revision,
         };
-        self.save_meta_and_commit(&mut committed, meta, wtxn, CacheChange::Reset)?;
-        self.unsynced_commits.store(0, Ordering::Release);
-        Ok(())
-    }
-
-    fn restore_versions(
-        &self,
-        wtxn: &WriteTransaction,
-        snap: &MvccSnapshotData,
-    ) -> Result<(), StorageError> {
-        let mut key_tbl = wtxn
-            .open_table(KEY_REVS_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let mut rev_tbl = wtxn
-            .open_table(REV_INDEX_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let mut versions: Vec<_> = snap.key_versions.iter().collect();
-        versions.sort_by_key(|version| version.mod_revision);
-        let mut previous = BTreeMap::<&[u8], &SnapshotKeyVersion>::new();
-        let mut expected = snap.compacted_revision.max(2);
-        for group in versions.chunk_by(|a, b| a.mod_revision == b.mod_revision) {
-            let revision = group[0].mod_revision;
-            if revision > snap.current_revision || revision > expected || revision < 2 {
-                return Err(StorageError::Integrity(format!(
-                    "invalid snapshot revision {revision}, expected {expected}"
-                )));
+        let mut restored = Restore::new(meta, snap.members.clone(), snap.leases.clone())?;
+        for v in &snap.key_versions {
+            if v.is_tombstone != (v.version == 0)
+                || (v.is_tombstone && !v.plaintext_value.is_empty())
+            {
+                return Err(StorageError::Integrity(
+                    "invalid snapshot tombstone".to_owned(),
+                ));
             }
-            let mut events = Vec::new();
-            for &kv in group {
-                let envelope = if kv.is_tombstone {
-                    Vec::new()
-                } else {
-                    self.cipher
-                        .seal(&kv.key, kv.mod_revision, &kv.plaintext_value)?
-                };
-                let rec = StoredVersionRecord {
-                    create_revision: kv.create_revision,
-                    version: kv.version,
-                    lease: kv.lease,
-                    is_tombstone: kv.is_tombstone,
-                    envelope_value: envelope.clone(),
-                };
-                let ck = encode_composite_key(&kv.key, kv.mod_revision);
-                let rec_bytes = postcard::to_stdvec(&rec)?;
-                key_tbl
-                    .insert(ck.as_slice(), rec_bytes.as_slice())
-                    .map_err(|e| StorageError::Redb(e.to_string()))?;
-
-                let prior = if kv.is_tombstone {
-                    previous.remove(kv.key.as_slice())
-                } else {
-                    previous.insert(&kv.key, kv)
-                };
-                if revision >= snap.compacted_revision {
-                    let prev = if let Some(prior) = prior {
-                        Some(StoredPrevRecord {
-                            create_revision: prior.create_revision,
-                            mod_revision: prior.mod_revision,
-                            version: prior.version,
-                            lease: prior.lease,
-                            envelope_value: self.cipher.seal(
-                                &prior.key,
-                                prior.mod_revision,
-                                &prior.plaintext_value,
-                            )?,
-                        })
-                    } else {
-                        None
-                    };
-                    events.push(StoredRevEvent {
-                        kind: if kv.is_tombstone {
-                            WatchEventKind::Delete
-                        } else {
-                            WatchEventKind::Put
-                        },
-                        key: kv.key.clone(),
-                        create_revision: kv.create_revision,
-                        mod_revision: kv.mod_revision,
-                        version: kv.version,
-                        lease: kv.lease,
-                        envelope_value: envelope,
-                        prev,
-                    });
-                }
-            }
-            if !events.is_empty() {
-                let encoded = postcard::to_stdvec(&events)?;
-                rev_tbl
-                    .insert(revision, encoded.as_slice())
-                    .map_err(|e| StorageError::Redb(e.to_string()))?;
-                expected += 1;
-            }
+            let sealed = if v.is_tombstone {
+                Vec::new()
+            } else {
+                self.cipher
+                    .seal(&v.key, v.mod_revision, &v.plaintext_value)?
+            };
+            let meta = Identity {
+                key: v.key.clone(),
+                create_revision: v.create_revision,
+                mod_revision: v.mod_revision,
+                version: v.version,
+                lease: v.lease,
+            };
+            restored.push(Arc::new(Version {
+                meta,
+                envelope: Envelope::new(sealed),
+            }))?;
         }
-        if expected <= snap.current_revision {
-            return Err(StorageError::Integrity(format!(
-                "missing snapshot revision {expected}"
-            )));
+        let root = restored.finish()?;
+        images.publish(&root, true)?;
+        self.segment_bytes.store(images.bytes(), Ordering::Release);
+        if let Some(cache) = self.cache() {
+            cache.clear();
         }
+        *current = root;
+        self.current_revision
+            .store(meta.current_revision, Ordering::Release);
         Ok(())
     }
 }

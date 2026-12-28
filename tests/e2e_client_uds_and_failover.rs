@@ -1,5 +1,5 @@
 //! `ChoClient` Unix Domain Socket (`/run/cho/cho.sock`) fast-path, hybrid UDS -> mTLS H2 failover,
-//! and amortized `redb` crash-recovery WAL replay tests.
+//! and crash recovery from a stale manifest and WAL tests.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -193,7 +193,7 @@ async fn cho_client_unix_socket_and_tls_failover() {
 }
 
 #[tokio::test]
-async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encryption() {
+async fn crash_recovery_replays_wal_over_stale_manifest_with_secrets_encryption() {
     let tmp = tempdir().unwrap();
     let (tls, _ca, _cert, _key) = make_tls_bundle();
     let data_dir = tmp.path().join("crash_node");
@@ -211,8 +211,7 @@ async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encry
         cfg
     };
 
-    // Phase 1: write 10 initial keys, force a durable redb checkpoint, and snapshot the stale redb file.
-    let stale_redb_copy = tmp.path().join("stale_mvcc.redb");
+    let stale_manifest = tmp.path().join("stale_mvcc.manifest");
     {
         let node = ChoNodeHandle::start_node(make_cfg(tls.clone()))
             .await
@@ -228,9 +227,8 @@ async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encry
                 .unwrap();
         }
         node.raft().mvcc().flush_durable().unwrap();
-        fs::copy(data_dir.join("mvcc.redb"), &stale_redb_copy).unwrap();
+        fs::copy(data_dir.join("mvcc.manifest"), &stale_manifest).unwrap();
 
-        // Phase 2: write 30 MORE mutations (including encrypted K8s Secrets!) persisted in RegionWal.
         for i in 10..35u32 {
             client
                 .put(PutRequest::new(
@@ -243,10 +241,13 @@ async fn crash_recovery_replays_wal_over_stale_amortized_redb_with_secrets_encry
         node.shutdown().await.unwrap();
     }
 
-    // Simulate sudden power loss before amortized `redb` checkpoint by restoring `stale_mvcc.redb`
-    fs::copy(&stale_redb_copy, data_dir.join("mvcc.redb")).unwrap();
+    let secret = b"top-secret-token-";
+    for entry in fs::read_dir(data_dir.join("wal")).unwrap() {
+        let contents = fs::read(entry.unwrap().path()).unwrap();
+        assert!(!contents.windows(secret.len()).any(|bytes| bytes == secret));
+    }
+    fs::copy(&stale_manifest, data_dir.join("mvcc.manifest")).unwrap();
 
-    // Phase 3: restart node -> RegionWal replay MUST deterministically restore all 35 keys & revisions!
     let recovered = ChoNodeHandle::start_node(make_cfg(tls)).await.unwrap();
     let client = ChoClient::connect_unix(&sock_path).await.unwrap();
 

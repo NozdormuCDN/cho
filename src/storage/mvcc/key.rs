@@ -16,6 +16,16 @@ fn split_at_first_null(key: &[u8]) -> (&[u8], &[u8]) {
 /// - Within the same `key`, `(!rev).to_be_bytes()` orders revisions newest-first (`u64::MAX` -> `0`).
 #[must_use]
 pub fn encode_composite_key(key: &[u8], rev: u64) -> Vec<u8> {
+    let mut out = encode_user_key(key);
+    out.extend_from_slice(&(!rev).to_be_bytes());
+    out
+}
+
+pub(super) fn index_key(key: &[u8]) -> vart::VariableSizeKey {
+    encode_user_key(key).into()
+}
+
+pub(super) fn encode_user_key(key: &[u8]) -> Vec<u8> {
     let (plain, escaped) = split_at_first_null(key);
     let mut out = Vec::with_capacity(key.len() + escaped.len() + 10);
     out.extend_from_slice(plain);
@@ -26,7 +36,6 @@ pub fn encode_composite_key(key: &[u8], rev: u64) -> Vec<u8> {
         }
     }
     out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&(!rev).to_be_bytes());
     out
 }
 

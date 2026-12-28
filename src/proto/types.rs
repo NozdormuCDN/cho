@@ -744,7 +744,7 @@ pub struct MaintenanceStatus {
     pub header: ResponseHeader,
     /// Engine version string.
     pub version: String,
-    /// Total on-disk storage bytes (WAL + `redb`).
+    /// Total on-disk storage bytes (WAL + the state image).
     pub db_size: i64,
     /// Current known Raft leader member ID (`0` if none).
     pub leader: u64,
@@ -756,7 +756,7 @@ pub struct MaintenanceStatus {
     pub raft_applied_index: u64,
     /// Active diagnostic warnings or errors.
     pub errors: Vec<String>,
-    /// Storage bytes actively in use by `redb`.
+    /// Storage bytes actively in use by the state image.
     pub db_size_in_use: i64,
     /// `true` if this member is currently a Raft Learner.
     pub is_learner: bool,
