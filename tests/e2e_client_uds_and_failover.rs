@@ -377,7 +377,7 @@ async fn cho_daemon_hearthstone_toml_auto_kek_uds_perms_and_sigterm_graceful_flu
          tls_key_path = \"{}\"\n\
          wal_region_bytes = 2097152\n\
          l1_cache_max_bytes = 16777216\n\
-         prob_tick_scale = 10\n",
+         peer_profile = \"lan\"\n",
         data_dir.display(),
         kek_path.display(),
         run_sock.display(),

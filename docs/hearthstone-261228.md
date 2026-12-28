@@ -12,13 +12,13 @@ Keep the [host reader gate][host] in force. A missing contract, an unknown forma
 
 Keep the WAL, MVCC manifest, writer lock, [immutable segments][images] and local key together. Each volume belongs to its original cluster and member. Join a new member with a fresh data directory. Both encrypted modes seal Raft log payloads. During [state transfer][snapshots] the receiving member seals values with its own key. Verify [the format contract][contract] before opening an existing volume.
 
-Budget memory for live values, retained versions, pending writes and pinned snapshots. Use `spill_history` to read checkpointed historical values from the segments. The [optional point cache][config] stores decrypted copies when `l1_cache_max_bytes` is positive. Compact regularly to bound the retained revision window.
+Budget memory for live values, retained versions, pending writes and pinned snapshots. Use `spill_history` to read checkpointed historical values from the segments. The [optional point cache][config] stores decrypted copies when `l1_cache_max_bytes` is positive. Compact regularly to bound the retained revision window. The [maintenance stream][snapshots] exports a portable Cho image with decrypted records. Protect the client-side copy alongside the recovery material.
 
 ## OpenRaft deployment
 
 Run a homogeneous OpenRaft group on fresh or verified compatible volumes. Use the same [peer protocol][peer] and [reader epoch][format] on every member. Initialize a fresh group with the lowest initial voter. Add members as learners and promote them after catch-up. [Membership API][membership]
 
-The [ordered log][failure] persists votes, committed log identities and purge boundaries. Size the [replication window][pipeline] with `max_pipeline_inflight`. Heartbeat requests use independent streams on the same QUIC connection.
+The [ordered log][failure] persists votes, committed log identities and purge boundaries. Size the [replication window][pipeline] with `max_pipeline_inflight`. Heartbeat requests use independent streams on the same QUIC connection. For long-haul links set `peer_profile = "wan"` consistently across members. Check the [timing profile][timing] against round trips and packet loss before activation.
 
 Stop on a failed manifest or checkpoint check. Preserve incompatible volumes offline. Any offline conversion must preserve the applied log identity, membership, encrypted values, lease grants and [retained Watch history][snapshots] in both directions before cutover.
 
@@ -51,5 +51,6 @@ Treat a [persistence or apply failure][failure] as a failed handoff. Preserve th
 [failure]: ../src/raft/log.rs
 [peer]: ../src/raft/tls.rs
 [membership]: ../src/raft/node/membership.rs
+[timing]: ../src/raft/types.rs
 [pipeline]: ../src/raft/network/pipeline.rs
 [wal]: ../src/storage/wal.rs

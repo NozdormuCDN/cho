@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::proto::ClusterMember;
-use crate::raft::RaftTlsMaterial;
+use crate::raft::{RaftConfig, RaftTlsMaterial};
 use crate::storage::{DEFAULT_WAL_SEGMENT_BYTES, EncryptMode};
 use aws_lc_rs::rand::fill as rand_fill;
 use serde::{Deserialize, Serialize};
@@ -176,10 +176,11 @@ impl ChoNodeConfig {
     pub fn single_node(data_dir: impl Into<PathBuf>, tls: ChoTlsConfig) -> Self {
         let data_dir = data_dir.into();
         let sock = data_dir.join("cho.sock");
+        let raft = RaftConfig::default();
         Self {
-            node_id: 1,
-            name: "cho-1".to_owned(),
-            cluster_id: 0xC400_0000_0000_0001,
+            node_id: raft.node_id,
+            name: raft.node_name,
+            cluster_id: raft.cluster_id,
             data_dir,
             grpc_listen_addr: SocketAddr::from(([127, 0, 0, 1], 2379)),
             peer_listen_addr: SocketAddr::from(([127, 0, 0, 1], 2380)),
@@ -195,13 +196,13 @@ impl ChoNodeConfig {
             l1_cache_max_bytes: 0,
             spill_history: false,
             l1_cache_max_entries: 16_384,
-            watch_broadcast_capacity: 1_024,
-            election_timeout_min: Duration::from_millis(250),
-            election_timeout_max: Duration::from_millis(450),
-            heartbeat_interval: Duration::from_millis(60),
-            snapshot_threshold_entries: 4_096,
-            max_pipeline_inflight: 16,
-            peer_max_window_bytes: windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
+            watch_broadcast_capacity: raft.watch_broadcast_capacity,
+            election_timeout_min: raft.election_timeout_min,
+            election_timeout_max: raft.election_timeout_max,
+            heartbeat_interval: raft.heartbeat_interval,
+            snapshot_threshold_entries: raft.snapshot_threshold_entries,
+            max_pipeline_inflight: raft.max_pipeline_inflight,
+            peer_max_window_bytes: raft.peer_max_window_bytes,
         }
     }
 
@@ -209,13 +210,25 @@ impl ChoNodeConfig {
     /// cross-continent WAN deployments (`100–250 ms` RTT with packet loss).
     #[must_use]
     pub fn with_wan_profile(mut self) -> Self {
-        self.heartbeat_interval = Duration::from_millis(150);
-        self.election_timeout_min = Duration::from_millis(1_200);
-        self.election_timeout_max = Duration::from_millis(2_200);
-        self.max_pipeline_inflight = 16;
-        self.peer_max_window_bytes = windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES;
+        let wan = RaftConfig::default().with_wan_profile();
+        self.heartbeat_interval = wan.heartbeat_interval;
+        self.election_timeout_min = wan.election_timeout_min;
+        self.election_timeout_max = wan.election_timeout_max;
+        self.max_pipeline_inflight = wan.max_pipeline_inflight;
+        self.peer_max_window_bytes = wan.peer_max_window_bytes;
         self
     }
+}
+
+#[doc = "Expected peer network for `OpenRaft` RPC and election timing."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerProfile {
+    #[doc = "Low-latency cluster network."]
+    #[default]
+    Lan,
+    #[doc = "Long-haul links with 100 to 250 ms round trips."]
+    Wan,
 }
 
 /// Declarative TOML schema (`/etc/cho/cho.toml`) parsed by `cho daemon`.
@@ -284,9 +297,9 @@ pub struct ChoDaemonToml {
     #[doc = "Page durable historical values in from immutable segments."]
     #[serde(default)]
     pub spill_history: bool,
-    /// `windlord::prob` fixed-point tick scale (`10` = `100 ns/tick`).
-    #[serde(default = "default_prob_tick_scale")]
-    pub prob_tick_scale: u32,
+    #[doc = "Peer network profile for elections and replication."]
+    #[serde(default)]
+    pub peer_profile: PeerProfile,
     /// Maximum pipelined `AppendEntries` batches per peer QUIC stream (`16` default).
     #[serde(default = "default_max_pipeline_inflight")]
     pub max_pipeline_inflight: usize,
@@ -320,11 +333,8 @@ const fn default_true() -> bool {
 const fn default_wal_region_bytes() -> usize {
     DEFAULT_WAL_SEGMENT_BYTES
 }
-const fn default_prob_tick_scale() -> u32 {
-    10
-}
 const fn default_max_pipeline_inflight() -> usize {
-    16
+    RaftConfig::DEFAULT_MAX_PIPELINE_INFLIGHT
 }
 const fn default_peer_max_window_bytes() -> u64 {
     windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES
@@ -390,6 +400,9 @@ impl ChoDaemonToml {
         }
 
         let mut cfg = ChoNodeConfig::single_node(self.data_dir, tls);
+        if self.peer_profile == PeerProfile::Wan {
+            cfg = cfg.with_wan_profile();
+        }
         cfg.node_id = self.node_id;
         cfg.name = resolved_name;
         cfg.cluster_id = self.cluster_id;

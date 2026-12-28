@@ -137,21 +137,23 @@ impl Default for RaftConfig {
             heartbeat_interval: Duration::from_millis(60),
             snapshot_threshold_entries: 4_096,
             watch_broadcast_capacity: 1_024,
-            max_pipeline_inflight: 16,
+            max_pipeline_inflight: Self::DEFAULT_MAX_PIPELINE_INFLIGHT,
             peer_max_window_bytes: windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES,
         }
     }
 }
 
 impl RaftConfig {
+    pub(crate) const DEFAULT_MAX_PIPELINE_INFLIGHT: usize = 16;
+
     /// Tunes Raft election/heartbeat timers and QUIC `SSCP-PROB` pipelining defaults for
     /// cross-continent WAN deployments (e.g. `100–250 ms` RTT with packet loss).
     #[must_use]
     pub fn with_wan_profile(mut self) -> Self {
-        self.heartbeat_interval = Duration::from_millis(150);
-        self.election_timeout_min = Duration::from_millis(1_200);
-        self.election_timeout_max = Duration::from_millis(2_200);
-        self.max_pipeline_inflight = 16;
+        self.heartbeat_interval = Duration::from_millis(500);
+        self.election_timeout_min = Duration::from_millis(1_500);
+        self.election_timeout_max = Duration::from_millis(2_500);
+        self.max_pipeline_inflight = Self::DEFAULT_MAX_PIPELINE_INFLIGHT;
         self.peer_max_window_bytes = windlord::quinn::DEFAULT_H3_MAX_WINDOW_BYTES;
         self
     }

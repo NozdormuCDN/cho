@@ -30,6 +30,40 @@ fn success(out: &Output) -> Value {
 }
 
 #[test]
+fn daemon_wan_profile_leaves_time_for_a_peer_round_trip() {
+    use cho::raft::RaftConfig;
+    use openraft::network::RPCOption;
+
+    let dir = tempdir().unwrap();
+    let config = fs::read_to_string(write_config(dir.path())).unwrap();
+    let defaults = RaftConfig::default();
+    for (profile, expected) in [
+        ("lan", defaults.clone()),
+        ("wan", defaults.with_wan_profile()),
+    ] {
+        let parsed = ChoDaemonToml::from_toml_str(&format!(
+            "peer_profile = \"{profile}\"\nmax_pipeline_inflight = 4\n{config}"
+        ))
+        .unwrap()
+        .into_node_config()
+        .unwrap();
+        assert_eq!(parsed.heartbeat_interval, expected.heartbeat_interval);
+        assert_eq!(parsed.election_timeout_min, expected.election_timeout_min);
+        assert_eq!(parsed.election_timeout_max, expected.election_timeout_max);
+        assert_eq!(parsed.max_pipeline_inflight, 4);
+        if profile == "wan" {
+            assert!(
+                RPCOption::new(parsed.heartbeat_interval)
+                    .soft_ttl()
+                    .as_millis()
+                    > 250
+            );
+            assert!(parsed.election_timeout_min >= parsed.heartbeat_interval * 3);
+        }
+    }
+}
+
+#[test]
 fn reader_contract_requires_both_directions() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();

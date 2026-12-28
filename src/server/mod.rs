@@ -17,7 +17,7 @@ use crate::storage::{ChoCongestionController, MvccConfig, MvccEngine};
 use tokio::net::TcpListener;
 
 pub use checkpoint::{Checkpoint, probe_local};
-pub use config::{ChoDaemonToml, ChoError, ChoNodeConfig, ChoTlsConfig};
+pub use config::{ChoDaemonToml, ChoError, ChoNodeConfig, ChoTlsConfig, PeerProfile};
 
 /// Running `cho` consensus node handle owning the `:2379` mTLS gRPC/fast-path listener, `:2380`
 /// `OpenRaft` peer mTLS QUIC listener, optional Unix Domain Socket server, and storage engine.
