@@ -29,6 +29,8 @@ Require a current quorum for [KeepAlive][leases]. Retry an unavailable renewal t
 
 Use `cho ctl ready` for a bounded local status and MVCC read over the configured Unix socket. It works during leader election. A server with [supervisor notifications][notify] enabled probes that socket before reporting readiness and on each watchdog interval. Use the supervisor's shutdown deadline for process exit. STOPPING signals intent. Successful exit confirms the durable shutdown barrier.
 
+Treat a [persistence or apply failure][failure] as a failed handoff. Preserve the volume and daemon error, verify the storage device and let [WAL recovery][wal] inspect the tail. If recovery rejects an earlier segment, keep that replica offline and restore it from a verified peer. Never trim a segment by hand. Resolve requests interrupted before a reply against the committed state or a request identifier stored in the same transaction before retrying.
+
 [config]: ../src/server/config.rs
 [proposals]: ../src/raft/node/proposal.rs
 [transactions]: ../src/storage/mvcc/transaction.rs
@@ -40,3 +42,5 @@ Use `cho ctl ready` for a bounded local status and MVCC read over the configured
 [host]: https://github.com/NozdormuCDN/hearthstone/blob/0ac12aa2be3bd11c724d42e67edd619fe21291c3/src/daemon/release.rs
 [probe]: ../src/server/checkpoint.rs
 [notify]: ../src/bin/cho/notify.rs
+[failure]: ../src/raft/node/persistence.rs
+[wal]: ../src/storage/wal.rs
