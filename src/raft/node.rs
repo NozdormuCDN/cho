@@ -3,6 +3,8 @@
 //! catch-up + `MemberPromote`), linearizable `ReadIndex`, deterministic Leader-proposed
 //! `ExpireLease`, and `BudgetPacer`-paced background compaction.
 
+mod proposal;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -120,6 +122,7 @@ impl RaftCore {
 }
 
 struct QueuedProposal {
+    term: u64,
     payload: Vec<u8>,
     tx: oneshot::Sender<Result<AppliedOutcome, ChoWireError>>,
 }
@@ -1205,119 +1208,6 @@ impl RaftNode {
         postcard::to_stdvec(&snap).map_err(|e| ChoWireError::Internal(e.to_string()))
     }
 
-    /// Appends `cmd` to the Leader's WAL using true concurrent group-commit coalescing (up to
-    /// `512` concurrent proposals per `fdatasync`), replicates to a voter quorum (or commits
-    /// immediately in 1-node mode), and awaits state-machine application.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChoWireError`] if this node is not Leader, steps down mid-commit, or apply fails.
-    pub async fn propose_command(&self, cmd: RaftCommand) -> Result<AppliedOutcome, ChoWireError> {
-        let payload =
-            postcard::to_stdvec(&cmd).map_err(|e| ChoWireError::Internal(e.to_string()))?;
-
-        // Fast-fail if not leader before enqueuing.
-        if !self.is_leader() {
-            return Err(self.not_leader_error());
-        }
-
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut queue = self.proposal_queue.lock();
-            if *self.shutdown_tx.borrow() {
-                return Err(ChoWireError::Unavailable("node stopping".to_owned()));
-            }
-            queue.push_back(QueuedProposal { payload, tx });
-        }
-
-        {
-            let _flush_guard = self.proposal_flush_lock.lock().await;
-            if !self.proposal_queue.lock().is_empty() {
-                // Coalesce concurrent writers arriving during the adaptive `windlord::prob` delay.
-                let gc_delay = self.congestion.group_commit_delay();
-                if gc_delay > Duration::ZERO {
-                    tokio::time::sleep(gc_delay).await;
-                }
-
-                let batch: Vec<QueuedProposal> = {
-                    let mut q = self.proposal_queue.lock();
-                    let take = q.len().min(MAX_GROUP_COMMIT_BATCH);
-                    q.drain(..take).collect()
-                };
-
-                if !batch.is_empty() {
-                    let (single_voter, entries_opt, hs_opt) = {
-                        let mut c = self.core.lock();
-                        if c.role == RaftRole::Leader {
-                            let (last_idx, _) = self.wal.last_index_and_term();
-                            let term = c.current_term;
-                            let single_voter =
-                                c.voters.len() == 1 && c.voters.contains_key(&self.cfg.node_id);
-                            let mut wal_entries = Vec::with_capacity(batch.len());
-                            let mut next_idx = last_idx;
-                            for item in batch {
-                                next_idx += 1;
-                                c.waiters.insert(next_idx, item.tx);
-                                wal_entries.push(WalLogEntry {
-                                    index: next_idx,
-                                    term,
-                                    payload: item.payload,
-                                });
-                            }
-                            c.match_index.insert(self.cfg.node_id, next_idx);
-                            if single_voter {
-                                c.commit_index = next_idx;
-                            }
-                            let hs = if single_voter {
-                                Some(WalHardState {
-                                    term,
-                                    voted_for: Some(self.cfg.node_id),
-                                    commit_index: next_idx,
-                                })
-                            } else {
-                                None
-                            };
-                            (single_voter, Some(wal_entries), hs)
-                        } else {
-                            let err = Self::not_leader_error_locked(&c);
-                            drop(c);
-                            for item in batch {
-                                let _ = item.tx.send(Err(err.clone()));
-                            }
-                            (false, None, None)
-                        }
-                    };
-
-                    if let Some(wal_entries) = entries_opt {
-                        let stage_res = self.wal.stage(&wal_entries, hs_opt);
-                        let flush_res = match stage_res {
-                            Ok(()) => self.wal.flush_and_sync(),
-                            Err(e) => Err(e),
-                        };
-                        if let Err(err) = flush_res {
-                            let wire_err = err.to_wire_error();
-                            let mut c = self.core.lock();
-                            for entry in &wal_entries {
-                                if let Some(waiter) = c.waiters.remove(&entry.index) {
-                                    let _ = waiter.send(Err(wire_err.clone()));
-                                }
-                            }
-                        } else if single_voter {
-                            self.apply_notify.notify_one();
-                        } else {
-                            self.replicate_notify.notify_waiters();
-                        }
-                    }
-                }
-            }
-        }
-
-        tokio::time::timeout(self.commit_timeout(), rx)
-            .await
-            .map_err(|_| ChoWireError::Unavailable("Raft commit timeout".to_owned()))?
-            .map_err(|_| ChoWireError::Unavailable("Raft proposal canceled".to_owned()))?
-    }
-
     fn not_leader_error_locked(c: &RaftCore) -> ChoWireError {
         let urls = if !c.leader_client_urls.is_empty() {
             c.leader_client_urls.clone()
@@ -1939,7 +1829,7 @@ impl RaftNode {
             RaftCommand::Txn(req) => {
                 let (resp, watch_batch) = self
                     .mvcc
-                    .apply_txn(log_index, log_term, mid, &req)
+                    .replay_txn(log_index, log_term, mid, &req)
                     .map_err(|e| e.to_wire_error())?;
                 if let Some(wb) = watch_batch {
                     self.watch_hub.publish(wb);

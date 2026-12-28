@@ -487,6 +487,8 @@ pub struct RangeFlightKey {
     pub range_end: Vec<u8>,
     /// Effective snapshot revision.
     pub revision: u64,
+    #[doc = "Historical revision requested by the caller, zero for latest."]
+    pub requested_revision: u64,
     /// Pagination limit.
     pub limit: u64,
     /// Keys-only flag.
@@ -503,6 +505,7 @@ impl RangeFlightKey {
             key: req.key.clone(),
             range_end: req.range_end.clone(),
             revision: effective_revision,
+            requested_revision: req.revision,
             limit: req.limit,
             keys_only: req.keys_only,
             count_only: req.count_only,

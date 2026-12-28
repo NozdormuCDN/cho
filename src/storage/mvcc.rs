@@ -5,17 +5,15 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::proto::{
-    ClusterMember, CompactRequest, CompactResponse, CompareOp, CompareTarget, DeleteRangeRequest,
-    DeleteRangeResponse, KeyValue, LeaseGrantResponse, LeaseRevokeResponse, PutRequest,
-    PutResponse, RangeRequest, RangeResponse, ResponseHeader, TxnCompare, TxnOp, TxnOpResponse,
-    TxnRequest, TxnResponse, WatchEvent, WatchEventKind, key_in_range,
+    ClusterMember, CompactRequest, CompactResponse, DeleteRangeRequest, DeleteRangeResponse,
+    KeyValue, LeaseGrantResponse, LeaseRevokeResponse, PutRequest, PutResponse, RangeRequest,
+    ResponseHeader, WatchEvent, WatchEventKind,
 };
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::rand::fill as csprng_fill;
@@ -26,13 +24,17 @@ use redb::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::storage::cache::{RangeFlightKey, RangeSingleflight, ShardedS3Fifo};
+use crate::storage::cache::{RangeSingleflight, ShardedS3Fifo};
 use crate::storage::congestion::ChoCongestionController;
 use crate::storage::error::StorageError;
 
 #[cfg(feature = "server")]
 pub(crate) mod checkpoint;
 mod key;
+mod range;
+mod transaction;
+#[cfg(test)]
+mod transaction_tests;
 
 pub use key::{decode_composite_key, encode_composite_key};
 
@@ -295,6 +297,23 @@ pub(crate) struct PersistedMeta {
 }
 
 impl PersistedMeta {
+    fn resolve_revision(self, requested: u64, latest: u64) -> Result<u64, StorageError> {
+        if requested == 0 {
+            Ok(latest)
+        } else if requested < self.compacted_revision {
+            Err(StorageError::Compacted {
+                compact_revision: self.compacted_revision,
+            })
+        } else if requested > self.current_revision {
+            Err(StorageError::FutureRevision {
+                requested,
+                current: self.current_revision,
+            })
+        } else {
+            Ok(requested)
+        }
+    }
+
     fn read(table: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<Self, StorageError> {
         let state = table
             .get(META_STATE_KEY)
@@ -870,259 +889,6 @@ impl RedbMvccEngine {
             },
             batch,
         ))
-    }
-
-    /// Applies an atomic compare-and-swap [`TxnRequest`].
-    ///
-    /// **Strict MVCC Determinism**: `current_revision` increments by `1` **if and only if** the
-    /// executed branch performs at least one actual KV mutation (`Put`, or `DeleteRange` with
-    /// `deleted > 0`). Failed CAS transactions that only return `Range` reads do **not** increment
-    /// `current_revision`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] on invalid lease reference or storage failure.
-    pub fn apply_txn(
-        &self,
-        log_index: u64,
-        log_term: u64,
-        member_id: u64,
-        req: &TxnRequest,
-    ) -> Result<(TxnResponse, Option<CommittedWatchBatch>), StorageError> {
-        let mut committed = self.write_gate.lock();
-        let mut meta = *committed;
-        if log_index != 0 && log_index <= meta.applied_log_index {
-            let hdr = self.make_header(member_id, log_term, meta.current_revision);
-            return Ok((
-                TxnResponse {
-                    header: hdr,
-                    succeeded: false,
-                    responses: Vec::new(),
-                },
-                None,
-            ));
-        }
-
-        let wtxn = self.begin_amortized_write()?;
-        let base_rev = meta.current_revision;
-        let candidate_rev = base_rev + 1;
-        let mut rev_events = Vec::new();
-        let mut watch_events = Vec::new();
-
-        let (succeeded, mut responses) = self.exec_txn_recursive(
-            &wtxn,
-            base_rev,
-            candidate_rev,
-            req,
-            &mut rev_events,
-            &mut watch_events,
-            0,
-        )?;
-
-        let mutated = !rev_events.is_empty();
-        if mutated {
-            let mut rev_tbl = wtxn
-                .open_table(REV_INDEX_TABLE)
-                .map_err(|e| StorageError::Redb(e.to_string()))?;
-            let encoded = postcard::to_stdvec(&rev_events)?;
-            rev_tbl
-                .insert(candidate_rev, encoded.as_slice())
-                .map_err(|e| StorageError::Redb(e.to_string()))?;
-            meta.current_revision = candidate_rev;
-        }
-        if log_index > 0 {
-            meta.applied_log_index = log_index;
-            meta.applied_log_term = log_term;
-        }
-        let final_rev = meta.current_revision;
-        self.save_meta_and_commit(
-            &mut committed,
-            meta,
-            wtxn,
-            CacheChange::Events(&watch_events),
-        )?;
-
-        let hdr = self.make_header(member_id, log_term, final_rev);
-        stamp_txn_headers(&mut responses, hdr);
-
-        let batch = if watch_events.is_empty() {
-            None
-        } else {
-            Some(CommittedWatchBatch {
-                revision: final_rev,
-                events: watch_events,
-            })
-        };
-        Ok((
-            TxnResponse {
-                header: hdr,
-                succeeded,
-                responses,
-            },
-            batch,
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn exec_txn_recursive(
-        &self,
-        wtxn: &WriteTransaction,
-        base_rev: u64,
-        candidate_rev: u64,
-        req: &TxnRequest,
-        rev_events: &mut Vec<StoredRevEvent>,
-        watch_events: &mut Vec<WatchEvent>,
-        depth: usize,
-    ) -> Result<(bool, Vec<TxnOpResponse>), StorageError> {
-        if depth > 16 {
-            return Err(StorageError::InvalidArgument(
-                "nested Txn depth exceeded limit 16".to_owned(),
-            ));
-        }
-        // Visibility inside Txn: any mutation already performed earlier in this Txn lives at `candidate_rev`.
-        let visible_rev = if rev_events.is_empty() {
-            base_rev
-        } else {
-            candidate_rev
-        };
-        let succeeded = self.evaluate_compares_in_wtxn(wtxn, visible_rev, &req.compares)?;
-        let ops = if succeeded {
-            &req.success
-        } else {
-            &req.failure
-        };
-
-        let mut responses = Vec::with_capacity(ops.len());
-        for op in ops {
-            let cur_vis = if rev_events.is_empty() {
-                base_rev
-            } else {
-                candidate_rev
-            };
-            match op {
-                TxnOp::Range(r_req) => {
-                    let target_rev = if r_req.revision == 0 {
-                        cur_vis
-                    } else {
-                        r_req.revision
-                    };
-                    let tbl = wtxn
-                        .open_table(KEY_REVS_TABLE)
-                        .map_err(|e| StorageError::Redb(e.to_string()))?;
-                    let resp = self.scan_table_at_revision(
-                        &tbl,
-                        r_req,
-                        target_rev,
-                        cur_vis,
-                        ResponseHeader::default(),
-                    )?;
-                    responses.push(TxnOpResponse::Range(resp));
-                }
-                TxnOp::Put(p_req) => {
-                    let (prev_kv, new_kv) =
-                        self.exec_put_in_txn(wtxn, candidate_rev, p_req, rev_events)?;
-                    watch_events.push(WatchEvent {
-                        kind: WatchEventKind::Put,
-                        kv: new_kv,
-                        prev_kv: prev_kv.clone(),
-                    });
-                    responses.push(TxnOpResponse::Put(PutResponse {
-                        header: ResponseHeader::default(),
-                        prev_kv: if p_req.prev_kv { prev_kv } else { None },
-                    }));
-                }
-                TxnOp::DeleteRange(d_req) => {
-                    let deleted_prevs = self.exec_delete_in_txn(
-                        wtxn,
-                        cur_vis,
-                        candidate_rev,
-                        d_req,
-                        rev_events,
-                        watch_events,
-                    )?;
-                    let deleted = deleted_prevs.len() as u64;
-                    responses.push(TxnOpResponse::DeleteRange(DeleteRangeResponse {
-                        header: ResponseHeader::default(),
-                        deleted,
-                        prev_kvs: if d_req.prev_kv {
-                            deleted_prevs
-                        } else {
-                            Vec::new()
-                        },
-                    }));
-                }
-                TxnOp::Txn(sub_req) => {
-                    let (sub_ok, sub_resps) = self.exec_txn_recursive(
-                        wtxn,
-                        base_rev,
-                        candidate_rev,
-                        sub_req,
-                        rev_events,
-                        watch_events,
-                        depth + 1,
-                    )?;
-                    responses.push(TxnOpResponse::Txn(TxnResponse {
-                        header: ResponseHeader::default(),
-                        succeeded: sub_ok,
-                        responses: sub_resps,
-                    }));
-                }
-            }
-        }
-        Ok((succeeded, responses))
-    }
-
-    fn evaluate_compares_in_wtxn(
-        &self,
-        wtxn: &WriteTransaction,
-        visible_rev: u64,
-        compares: &[TxnCompare],
-    ) -> Result<bool, StorageError> {
-        if compares.is_empty() {
-            return Ok(true);
-        }
-        let tbl = wtxn
-            .open_table(KEY_REVS_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        for cmp in compares {
-            if cmp.range_end.is_empty() {
-                let kv = self
-                    .cipher
-                    .lookup_key_at_rev(&tbl, &cmp.key, visible_rev, false)?;
-                if !eval_single_compare(cmp, kv.as_ref()) {
-                    return Ok(false);
-                }
-            } else {
-                let req = RangeRequest {
-                    key: cmp.key.clone(),
-                    range_end: cmp.range_end.clone(),
-                    limit: 0,
-                    revision: visible_rev,
-                    serializable: true,
-                    keys_only: cmp.target != CompareTarget::Value,
-                    count_only: false,
-                };
-                let range_resp = self.scan_table_at_revision(
-                    &tbl,
-                    &req,
-                    visible_rev,
-                    visible_rev,
-                    ResponseHeader::default(),
-                )?;
-                if range_resp.kvs.is_empty() {
-                    if !eval_single_compare(cmp, None) {
-                        return Ok(false);
-                    }
-                } else {
-                    for kv in &range_resp.kvs {
-                        if !eval_single_compare(cmp, Some(kv)) {
-                            return Ok(false);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(true)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1771,260 +1537,6 @@ impl RedbMvccEngine {
         Ok(out)
     }
 
-    /// Synchronous MVCC `Range` query checking the `compacted_revision` `AtomicU64` fast gate,
-    /// consulting Tier 1 `ShardedS3Fifo` on latest point lookups, and falling back to O(log N)
-    /// multi-version B-Tree leapfrogging in `redb`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError::Compacted`] when `0 < req.revision < compacted_revision` or
-    /// [`StorageError::FutureRevision`] when `req.revision > current_revision`.
-    pub fn range(
-        &self,
-        req: &RangeRequest,
-        member_id: u64,
-        raft_term: u64,
-    ) -> Result<RangeResponse, StorageError> {
-        let mut fill_generation = None;
-        if req.range_end.is_empty() && req.revision == 0 {
-            let revision = self.current_revision();
-            let (hit, generation) = self.cache.lookup(&req.key);
-            if let Some(mut kv) = hit
-                && kv.mod_revision <= revision
-            {
-                if req.keys_only {
-                    kv.value.clear();
-                }
-                return Ok(RangeResponse {
-                    header: self.make_header(member_id, raft_term, revision),
-                    kvs: if req.count_only { Vec::new() } else { vec![kv] },
-                    more: false,
-                    count: 1,
-                });
-            }
-            if !req.keys_only && !req.count_only {
-                fill_generation = Some(generation);
-            }
-        }
-
-        let rtxn = self
-            .db
-            .begin_read()
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let metadata = rtxn
-            .open_table(META_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let snapshot = PersistedMeta::read(&metadata)?;
-        let cur_rev = snapshot.current_revision;
-        let comp_rev = snapshot.compacted_revision;
-        if req.revision > 0 && req.revision < comp_rev {
-            return Err(StorageError::Compacted {
-                compact_revision: comp_rev,
-            });
-        }
-        if req.revision > cur_rev {
-            return Err(StorageError::FutureRevision {
-                requested: req.revision,
-                current: cur_rev,
-            });
-        }
-
-        let header = self.make_header(member_id, raft_term, cur_rev);
-        let target_rev = if req.revision == 0 {
-            cur_rev
-        } else {
-            req.revision
-        };
-
-        let tbl = rtxn
-            .open_table(KEY_REVS_TABLE)
-            .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let resp = self.scan_table_at_revision(&tbl, req, target_rev, cur_rev, header)?;
-
-        if let (Some(generation), Some(kv)) = (fill_generation, resp.kvs.first()) {
-            self.cache.fill(kv, generation);
-        }
-        Ok(resp)
-    }
-
-    /// Async `Range` query that coalesces concurrent identical multi-key range reads through
-    /// [`RangeSingleflight`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError`] on compacted/future revision or storage failure.
-    pub async fn range_coalesced(
-        &self,
-        req: RangeRequest,
-        member_id: u64,
-        raft_term: u64,
-    ) -> Result<RangeResponse, StorageError> {
-        if req.range_end.is_empty() {
-            return self.range(&req, member_id, raft_term);
-        }
-        let cur_rev = self.current_revision();
-        let comp_rev = self.compacted_revision();
-        if req.revision > 0 && req.revision < comp_rev {
-            return Err(StorageError::Compacted {
-                compact_revision: comp_rev,
-            });
-        }
-        if req.revision > cur_rev {
-            return Err(StorageError::FutureRevision {
-                requested: req.revision,
-                current: cur_rev,
-            });
-        }
-        let eff_rev = if req.revision == 0 {
-            cur_rev
-        } else {
-            req.revision
-        };
-        let flight_key = RangeFlightKey::from_request(&req, eff_rev);
-        let mut pinned_req = req;
-        pinned_req.revision = eff_rev;
-
-        let mut resp = self
-            .singleflight
-            .execute(flight_key, || async {
-                self.range(&pinned_req, member_id, raft_term)
-            })
-            .await?;
-        resp.header = self.make_header(member_id, raft_term, self.current_revision());
-        Ok(resp)
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn scan_table_at_revision<T>(
-        &self,
-        tbl: &T,
-        req: &RangeRequest,
-        target_rev: u64,
-        _head_rev: u64,
-        header: ResponseHeader,
-    ) -> Result<RangeResponse, StorageError>
-    where
-        T: ReadableTable<&'static [u8], &'static [u8]>,
-    {
-        // Single-key point query: exact O(log N) B-Tree range seek.
-        if req.range_end.is_empty() {
-            let found = self
-                .cipher
-                .lookup_key_at_rev(tbl, &req.key, target_rev, req.keys_only)?;
-            return match found {
-                Some(kv) => Ok(RangeResponse {
-                    header,
-                    kvs: if req.count_only { Vec::new() } else { vec![kv] },
-                    more: false,
-                    count: 1,
-                }),
-                None => Ok(RangeResponse {
-                    header,
-                    kvs: Vec::new(),
-                    more: false,
-                    count: 0,
-                }),
-            };
-        }
-
-        // Multi-key range scan `[req.key, req.range_end)` using O(log N) distinct-key leapfrogging.
-        let mut lower = Bound::Included(encode_composite_key(&req.key, u64::MAX));
-        let upper_vec = if req.range_end == [0] {
-            None
-        } else {
-            Some(encode_composite_key(&req.range_end, u64::MAX))
-        };
-
-        let limit = usize::try_from(req.limit).unwrap_or(usize::MAX);
-        let has_limit = req.limit > 0;
-        let mut kvs = Vec::new();
-        let mut total_count = 0u64;
-        let mut more = false;
-
-        loop {
-            let upper_bound = match &upper_vec {
-                Some(u) => Bound::Excluded(u.as_slice()),
-                None => Bound::Unbounded,
-            };
-            let lower_bound = match &lower {
-                Bound::Included(v) => Bound::Included(v.as_slice()),
-                Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-                Bound::Unbounded => Bound::Unbounded,
-            };
-
-            let next_head = {
-                let mut iter = tbl
-                    .range::<&[u8]>((lower_bound, upper_bound))
-                    .map_err(|e| StorageError::Redb(e.to_string()))?;
-                match iter.next() {
-                    Some(res) => {
-                        let (ck, cv) = res.map_err(|e| StorageError::Redb(e.to_string()))?;
-                        Some((ck.value().to_vec(), cv.value().to_vec()))
-                    }
-                    None => None,
-                }
-            };
-            let Some((comp_key_bytes, val_bytes)) = next_head else {
-                break;
-            };
-            let (cur_key, head_entry_rev) = decode_composite_key(&comp_key_bytes)?;
-
-            if !key_in_range(&cur_key, &req.key, &req.range_end) {
-                break;
-            }
-
-            let need_kv = !req.count_only && (!has_limit || kvs.len() < limit);
-            if head_entry_rev <= target_rev {
-                let rec: StoredVersionRecord = postcard::from_bytes(&val_bytes)?;
-                if !rec.is_tombstone {
-                    total_count += 1;
-                    if need_kv {
-                        let value = if req.keys_only {
-                            Vec::new()
-                        } else {
-                            (*self
-                                .cipher
-                                .open(&cur_key, head_entry_rev, &rec.envelope_value)?)
-                            .clone()
-                        };
-                        kvs.push(KeyValue {
-                            key: cur_key.clone(),
-                            create_revision: rec.create_revision,
-                            mod_revision: head_entry_rev,
-                            version: rec.version,
-                            value,
-                            lease: rec.lease,
-                        });
-                    } else if has_limit && kvs.len() >= limit {
-                        more = true;
-                    }
-                }
-            } else if let Some(hist_kv) = self.cipher.lookup_key_at_rev(
-                tbl,
-                &cur_key,
-                target_rev,
-                req.keys_only || !need_kv,
-            )? {
-                total_count += 1;
-                if need_kv {
-                    kvs.push(hist_kv);
-                } else if has_limit && kvs.len() >= limit {
-                    more = true;
-                }
-            }
-
-            // Leapfrog past all older historical versions of `cur_key` in O(log N)!
-            lower = Bound::Excluded(encode_composite_key(&cur_key, 0));
-        }
-
-        Ok(RangeResponse {
-            header,
-            kvs,
-            more,
-            count: total_count,
-        })
-    }
-
     /// Replays committed watch batches from `REV_INDEX` in `[start_rev_inclusive ..= end_rev_inclusive]`
     /// for `WatchHub` historical catch-up and `RecvError::Lagged` fallback.
     ///
@@ -2335,12 +1847,9 @@ impl RedbMvccEngine {
             .db
             .begin_write()
             .map_err(|e| StorageError::Redb(e.to_string()))?;
-        let count = self.unsynced_commits.fetch_add(1, Ordering::AcqRel) + 1;
-        if count >= self.durable_checkpoint_interval {
-            self.unsynced_commits.store(0, Ordering::Release);
-            let _ = wtxn.set_durability(Durability::Immediate);
-        } else {
-            let _ = wtxn.set_durability(Durability::None);
+        if self.unsynced_commits.load(Ordering::Relaxed) + 1 < self.durable_checkpoint_interval {
+            wtxn.set_durability(Durability::None)
+                .map_err(|e| StorageError::Redb(e.to_string()))?;
         }
         Ok(wtxn)
     }
@@ -2363,6 +1872,9 @@ impl RedbMvccEngine {
         let started = Instant::now();
         wtxn.commit()
             .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let count = self.unsynced_commits.load(Ordering::Relaxed) + 1;
+        self.unsynced_commits
+            .store(count % self.durable_checkpoint_interval, Ordering::Relaxed);
         *committed = meta;
         let elapsed = started.elapsed();
         let sz = u32::try_from(meta_bytes.len()).unwrap_or(64);
@@ -2416,51 +1928,5 @@ impl RedbMvccEngine {
         }
         wtxn.commit().unwrap();
         self.cache.clear();
-    }
-}
-
-fn eval_single_compare(cmp: &TxnCompare, kv: Option<&KeyValue>) -> bool {
-    match cmp.target {
-        CompareTarget::Version => {
-            let lhs = kv.map_or(0, |k| k.version);
-            compare_ord(&lhs, &cmp.int_value, cmp.op)
-        }
-        CompareTarget::Create => {
-            let lhs = kv.map_or(0, |k| k.create_revision);
-            compare_ord(&lhs, &cmp.int_value, cmp.op)
-        }
-        CompareTarget::Mod => {
-            let lhs = kv.map_or(0, |k| k.mod_revision);
-            compare_ord(&lhs, &cmp.int_value, cmp.op)
-        }
-        CompareTarget::Value => {
-            let Some(k) = kv else {
-                return false;
-            };
-            compare_ord(k.value.as_slice(), cmp.byte_value.as_slice(), cmp.op)
-        }
-    }
-}
-
-fn compare_ord<T: Ord + ?Sized>(lhs: &T, rhs: &T, op: CompareOp) -> bool {
-    match op {
-        CompareOp::Equal => lhs == rhs,
-        CompareOp::Greater => lhs > rhs,
-        CompareOp::Less => lhs < rhs,
-        CompareOp::NotEqual => lhs != rhs,
-    }
-}
-
-fn stamp_txn_headers(responses: &mut [TxnOpResponse], header: ResponseHeader) {
-    for r in responses {
-        match r {
-            TxnOpResponse::Range(x) => x.header = header,
-            TxnOpResponse::Put(x) => x.header = header,
-            TxnOpResponse::DeleteRange(x) => x.header = header,
-            TxnOpResponse::Txn(x) => {
-                x.header = header;
-                stamp_txn_headers(&mut x.responses, header);
-            }
-        }
     }
 }

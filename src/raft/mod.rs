@@ -62,6 +62,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transaction_rejections_preserve_the_applied_prefix_and_epoch_one_replay() {
+        use crate::proto::{ChoWireError, TxnOp, TxnRequest};
+        use crate::storage::{WalHardState, WalLogEntry};
+
+        let tmp = tempdir().unwrap();
+        let congestion = Arc::new(ChoCongestionController::default());
+        let wal =
+            Arc::new(RegionWal::open(tmp.path().join("wal"), 4096, congestion.clone()).unwrap());
+        let mvcc = Arc::new(
+            RedbMvccEngine::open(
+                MvccConfig::new(tmp.path().join("db"), 42),
+                congestion.clone(),
+            )
+            .unwrap(),
+        );
+        let put = TxnOp::Put(PutRequest::new(b"marker".to_vec(), vec![1]));
+        let future = TxnOp::Range(RangeRequest {
+            revision: 10,
+            ..RangeRequest::point(b"marker".to_vec())
+        });
+        let request = |ops| {
+            RaftCommand::Txn(TxnRequest {
+                success: ops,
+                ..TxnRequest::default()
+            })
+        };
+        let legacy = request(vec![put.clone(), future.clone()]);
+        wal.append_and_sync(
+            &[WalLogEntry {
+                index: 1,
+                term: 1,
+                payload: postcard::to_stdvec(&legacy).unwrap(),
+            }],
+            Some(WalHardState {
+                term: 1,
+                voted_for: Some(1),
+                commit_index: 1,
+            }),
+        )
+        .unwrap();
+        let node = RaftNode::start(
+            RaftConfig {
+                cluster_id: 42,
+                ..RaftConfig::default()
+            },
+            wal,
+            mvcc,
+            congestion,
+            &test_tls_material(),
+            bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(node.mvcc().current_revision(), 2);
+        let invalid = node
+            .propose_command(request(vec![put.clone(), put.clone()]))
+            .await;
+        assert!(matches!(invalid, Err(ChoWireError::InvalidArgument(_))));
+        assert_eq!(node.wal().last_index_and_term().0, 1);
+        let result = node.propose_command(legacy).await;
+        assert!(matches!(result, Err(ChoWireError::FutureRevision { .. })));
+        assert_eq!(node.mvcc().applied_position().0, 2);
+        assert_eq!(node.mvcc().current_revision(), 2);
+        assert_eq!(
+            node.mvcc().changes_in_revision_range(2, 3).unwrap().len(),
+            1
+        );
+        let valid = TxnOp::Range(RangeRequest {
+            revision: 2,
+            ..RangeRequest::point(b"marker".to_vec())
+        });
+        let result = node
+            .propose_command(request(vec![put.clone(), valid]))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result,AppliedOutcome::Txn(resp) if resp.responses.len()==2 && resp.header.revision==3)
+        );
+        let persisted = node.wal().read_entry(3).unwrap().unwrap();
+        let cmd: RaftCommand = postcard::from_bytes(&persisted.payload).unwrap();
+        assert_eq!(cmd, request(vec![put]));
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn single_node_instant_quorum_read_index_and_watch_hub_dedup() {
         let tmp = tempdir().unwrap();
         let cong = Arc::new(ChoCongestionController::default());

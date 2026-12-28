@@ -8,6 +8,10 @@ Capture the output of `cho storage manifest` at packaging time for each verified
 
 Keep the [host reader gate][host] in force. A missing contract, an unknown format or a failed read requires manual qualification. For a migration, rehearse both readers and preservation of writes through fallback before scheduling activation.
 
+## Transaction handoff
+
+Qualify every possible leader before admitting transactions that rely on strict revision checks or nested comparisons. During a mixed-build rollout an older leader can still accept operations the new leader would reject. Drain those clients again before fallback. Review existing application records with their owners if earlier clients attempted invalid transactions. Recovery preserves the committed decisions and their Watch history. See [proposal ordering][proposals] and [transaction execution][transactions].
+
 ## Per-node handoff
 
 1. Verify quorum with `cho ctl member-list`. Choose an existing stable, unleased witness key with a known committed value. Use a high-entropy, non-sensitive witness in an encrypted namespace to exercise the KEK. Keep membership and advertised addresses stable through the trial.
@@ -22,6 +26,8 @@ Keep the [host reader gate][host] in force. A missing contract, an unknown forma
 Use `cho ctl ready` for a bounded local status and MVCC read over the configured Unix socket. It works during leader election. A server with [supervisor notifications][notify] enabled probes that socket before reporting readiness and on each watchdog interval. Use the supervisor's shutdown deadline for process exit. STOPPING signals intent. Successful exit confirms the durable shutdown barrier.
 
 [config]: ../src/server/config.rs
+[proposals]: ../src/raft/node/proposal.rs
+[transactions]: ../src/storage/mvcc/transaction.rs
 [format]: ../src/storage/mvcc.rs
 [contract]: ../src/bin/cho/storage.rs
 [host]: https://github.com/NozdormuCDN/hearthstone/blob/0ac12aa2be3bd11c724d42e67edd619fe21291c3/src/daemon/release.rs
