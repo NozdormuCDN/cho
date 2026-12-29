@@ -30,13 +30,17 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2::SendRequest;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use parking_lot::{Mutex, RwLock};
+use rustls::ClientConfig;
+use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::{CertificateRevocationListDer, ServerName};
+use rustls::sign::SingleCertAndKey;
+use time::OffsetDateTime;
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use url::Url;
+use zilliax::{Chain, Trust};
 
 /// Errors returned by [`ChoClient`].
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +85,7 @@ impl TlsPool {
         ca_pem: &[u8],
         client_cert_pem: &[u8],
         client_key_pem: &[u8],
+        crl_pem: Option<&[u8]>,
     ) -> Result<Self, ChoClientError> {
         if endpoints.is_empty() {
             return Err(ChoClientError::Transport(
@@ -92,7 +97,7 @@ impl TlsPool {
                 ChoClientError::Transport(format!("invalid endpoint URL `{ep}`: {e}"))
             })?;
         }
-        let cfg = build_client_tls_config(ca_pem, client_cert_pem, client_key_pem)?;
+        let cfg = build_client_tls_config(ca_pem, client_cert_pem, client_key_pem, crl_pem)?;
         Ok(Self {
             connector: TlsConnector::from(cfg),
             endpoints: RwLock::new(endpoints),
@@ -276,11 +281,28 @@ impl ChoClient {
         client_cert_pem: &[u8],
         client_key_pem: &[u8],
     ) -> Result<Self, ChoClientError> {
+        Self::connect_tls_with_crl(endpoints, ca_pem, client_cert_pem, client_key_pem, None).await
+    }
+
+    /// Creates an mTLS HTTP/2 `postcard` fast-path client across `endpoints` with optional CRL
+    /// enforcement on server certificates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChoClientError`] if `endpoints` is empty or the PEM certificates/keys/CRLs are invalid.
+    pub async fn connect_tls_with_crl(
+        endpoints: Vec<String>,
+        ca_pem: &[u8],
+        client_cert_pem: &[u8],
+        client_key_pem: &[u8],
+        crl_pem: Option<&[u8]>,
+    ) -> Result<Self, ChoClientError> {
         let pool = Arc::new(TlsPool::new(
             endpoints,
             ca_pem,
             client_cert_pem,
             client_key_pem,
+            crl_pem,
         )?);
         // Probe initial connectivity to at least one configured endpoint so invalid TLS credentials
         // or completely unreachable clusters surface on connect.
@@ -321,6 +343,7 @@ impl ChoClient {
             ca_pem,
             client_cert_pem,
             client_key_pem,
+            None,
         )?);
         let path = socket_path.as_ref().to_path_buf();
         // Verify at least local UDS or one mTLS endpoint is reachable at creation time.
@@ -951,40 +974,64 @@ fn build_client_tls_config(
     ca_pem: &[u8],
     client_cert_pem: &[u8],
     client_key_pem: &[u8],
+    crl_pem: Option<&[u8]>,
 ) -> Result<Arc<ClientConfig>, ChoClientError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut roots = RootCertStore::empty();
-    let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| ChoClientError::Tls(format!("invalid CA PEM: {e}")))?;
-    if ca_certs.is_empty() {
-        return Err(ChoClientError::Tls(
-            "CA PEM contained no certificates".to_owned(),
-        ));
-    }
-    for c in ca_certs {
-        roots
-            .add(c)
-            .map_err(|e| ChoClientError::Tls(format!("CA root rejected: {e}")))?;
-    }
+    let ca_str = std::str::from_utf8(ca_pem)
+        .map_err(|e| ChoClientError::Tls(format!("CA PEM is not valid UTF-8: {e}")))?;
+    let cert_str = std::str::from_utf8(client_cert_pem)
+        .map_err(|e| ChoClientError::Tls(format!("client cert PEM is not valid UTF-8: {e}")))?;
+    let key_str = std::str::from_utf8(client_key_pem)
+        .map_err(|e| ChoClientError::Tls(format!("client key PEM is not valid UTF-8: {e}")))?;
 
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(client_cert_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| ChoClientError::Tls(format!("invalid client cert PEM: {e}")))?;
-    if certs.is_empty() {
-        return Err(ChoClientError::Tls(
-            "client cert PEM contained no certificates".to_owned(),
-        ));
+    let roots = Arc::new(
+        Trust::rustls_roots(ca_str)
+            .map_err(|e| ChoClientError::Tls(format!("invalid CA trust bundle: {e}")))?,
+    );
+    let crls = match crl_pem {
+        Some(raw) => {
+            if raw.iter().all(u8::is_ascii_whitespace) {
+                return Err(ChoClientError::Tls(
+                    "configured CRL bundle is empty".to_owned(),
+                ));
+            }
+            let crl_str = std::str::from_utf8(raw)
+                .map_err(|e| ChoClientError::Tls(format!("CRL PEM is not valid UTF-8: {e}")))?;
+            let _ = Trust::from_pem(ca_str)
+                .map_err(|e| ChoClientError::Tls(format!("invalid CA trust bundle: {e}")))?
+                .with_crls(crl_str)
+                .map_err(|e| ChoClientError::Tls(format!("invalid CRL bundle: {e}")))?;
+            CertificateRevocationListDer::pem_slice_iter(raw)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| ChoClientError::Tls(format!("invalid CRL PEM: {e}")))?
+        }
+        None => Vec::new(),
+    };
+    let server_verifier = if crls.is_empty() {
+        WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider)).build()
+    } else {
+        WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
+            .with_crls(crls)
+            .only_check_end_entity_revocation()
+            .enforce_revocation_expiration()
+            .build()
     }
-    let key = PrivateKeyDer::from_pem_slice(client_key_pem)
-        .map_err(|e| ChoClientError::Tls(format!("invalid client private key PEM: {e}")))?;
+    .map_err(|e| ChoClientError::Tls(format!("failed building WebPkiServerVerifier: {e}")))?;
+
+    let chain = Chain::from_pem(cert_str)
+        .map_err(|e| ChoClientError::Tls(format!("invalid client cert PEM: {e}")))?;
+    let _info = chain
+        .client_info(OffsetDateTime::now_utc())
+        .map_err(|e| ChoClientError::Tls(format!("client cert rejected: {e}")))?;
+    let certified = chain
+        .certified_key(key_str, &provider)
+        .map_err(|e| ChoClientError::Tls(format!("invalid client mTLS cert/key: {e}")))?;
 
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| ChoClientError::Tls(format!("TLS protocol error: {e}")))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(certs, key)
-        .map_err(|e| ChoClientError::Tls(format!("invalid client mTLS cert/key: {e}")))?;
+        .with_webpki_verifier(server_verifier)
+        .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     Ok(Arc::new(cfg))
 }
@@ -1015,5 +1062,54 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err_pem, ChoClientError::Tls(_)));
+    }
+
+    #[tokio::test]
+    async fn connect_tls_rejects_server_only_expired_and_leaked_key_pems() {
+        let now = OffsetDateTime::now_utc();
+        let auth =
+            zilliax::Authority::generate("cho-client-unit", zilliax::Algorithm::P256, now).unwrap();
+        let server_id = zilliax::Identity::server(["127.0.0.1"]).unwrap();
+        let server_bundle = auth.issuer.issue(&server_id, now).unwrap();
+        let err_eku = ChoClient::connect_tls(
+            vec!["https://127.0.0.1:2379".to_owned()],
+            auth.root_pem().as_bytes(),
+            server_bundle.chain.pem().as_bytes(),
+            server_bundle.key_pem().as_bytes(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_eku, ChoClientError::Tls(_)));
+
+        let mut client_id = zilliax::Identity::client("cho-expired").unwrap();
+        client_id.lifetime_seconds = 60;
+        let expired_bundle = auth
+            .issuer
+            .issue(&client_id, now - time::Duration::seconds(120))
+            .unwrap();
+        let err_expired = ChoClient::connect_tls(
+            vec!["https://127.0.0.1:2379".to_owned()],
+            auth.root_pem().as_bytes(),
+            expired_bundle.chain.pem().as_bytes(),
+            expired_bundle.key_pem().as_bytes(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_expired, ChoClientError::Tls(_)));
+
+        let valid_client = auth
+            .issuer
+            .issue(&zilliax::Identity::client("cho-ok").unwrap(), now)
+            .unwrap();
+        let leaked_ca = format!("{}\n{}", auth.root_pem(), auth.root_key_pem());
+        let err_leak = ChoClient::connect_tls(
+            vec!["https://127.0.0.1:2379".to_owned()],
+            leaked_ca.as_bytes(),
+            valid_client.chain.pem().as_bytes(),
+            valid_client.key_pem().as_bytes(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_leak, ChoClientError::Tls(_)));
     }
 }

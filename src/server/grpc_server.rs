@@ -23,7 +23,8 @@ use crate::proto::{
     MemberListRequest, MemberPromoteRequest, MemberRemoveRequest, PutRequest, RangeRequest,
     SnapshotChunk, TxnRequest, WatchRequest,
 };
-use crate::raft::{RaftNode, RaftTlsMaterial, build_mtls_server_config};
+use crate::raft::tls::build_mtls_server_bundle;
+use crate::raft::{RaftNode, RaftTlsMaterial};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
@@ -31,11 +32,31 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::pki_types::UnixTime;
+use rustls::server::danger::ClientCertVerifier;
+use std::time::Duration;
+use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
+use zilliax::CertificateInfo;
 
 use crate::server::config::ChoError;
+
+pub(crate) struct GrpcTlsState {
+    acceptor: TlsAcceptor,
+    client_verifier: Arc<dyn ClientCertVerifier>,
+    pub(crate) info: CertificateInfo,
+}
+
+pub(crate) fn build_grpc_tls_state(tls: &RaftTlsMaterial) -> Result<Arc<GrpcTlsState>, ChoError> {
+    let bundle = build_mtls_server_bundle(tls)?;
+    Ok(Arc::new(GrpcTlsState {
+        acceptor: TlsAcceptor::from(bundle.config),
+        client_verifier: bundle.client_verifier,
+        info: bundle.info,
+    }))
+}
 
 enum ResponseBody {
     Fixed(Option<Bytes>, Option<HeaderMap>),
@@ -66,7 +87,8 @@ impl Body for ResponseBody {
     }
 }
 
-/// Spawns the `:2379` mTLS HTTP/2 client listener enforcing `WebPkiClientVerifier`.
+/// Spawns the `:2379` mTLS HTTP/2 client listener enforcing `WebPkiClientVerifier`, returning a
+/// watch sender for zero-downtime credential/CRL hot-reload.
 ///
 /// # Errors
 ///
@@ -76,9 +98,15 @@ pub(crate) fn spawn_client_mtls_server(
     tls: &RaftTlsMaterial,
     raft: Arc<RaftNode>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<tokio::task::JoinHandle<()>, ChoError> {
-    let server_cfg = build_mtls_server_config(tls)?;
-    let acceptor = TlsAcceptor::from(server_cfg);
+) -> Result<
+    (
+        watch::Sender<Arc<GrpcTlsState>>,
+        tokio::task::JoinHandle<()>,
+    ),
+    ChoError,
+> {
+    let initial = build_grpc_tls_state(tls)?;
+    let (tls_tx, tls_rx_root) = watch::channel(initial);
 
     let handle = tokio::spawn(async move {
         let mut conns = tokio::task::JoinSet::new();
@@ -95,7 +123,8 @@ pub(crate) fn spawn_client_mtls_server(
                         continue;
                     };
                     let _ = tcp.set_nodelay(true);
-                    let acceptor_c = acceptor.clone();
+                    let mut conn_tls_rx = tls_rx_root.clone();
+                    let acceptor_c = conn_tls_rx.borrow_and_update().acceptor.clone();
                     let raft_c = Arc::clone(&raft);
                     let mut conn_shutdown = shutdown_rx.clone();
                     let req_shutdown = shutdown_rx.clone();
@@ -103,6 +132,33 @@ pub(crate) fn spawn_client_mtls_server(
                         let Ok(tls_stream) = acceptor_c.accept(tcp).await else {
                             return;
                         };
+                        let Some(peer_certs) = tls_stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .filter(|c| !c.is_empty())
+                            .map(<[_]>::to_vec)
+                        else {
+                            return;
+                        };
+                        let Ok(leaf_info) = CertificateInfo::from_der(&peer_certs[0]) else {
+                            return;
+                        };
+                        if conn_tls_rx
+                            .borrow_and_update()
+                            .client_verifier
+                            .verify_client_cert(&peer_certs[0], &peer_certs[1..], UnixTime::now())
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let remaining = leaf_info
+                            .not_after
+                            .saturating_sub(OffsetDateTime::now_utc().unix_timestamp());
+                        let expiry = tokio::time::sleep(Duration::from_secs(
+                            u64::try_from(remaining).unwrap_or_default(),
+                        ));
+                        tokio::pin!(expiry);
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let raft_req = Arc::clone(&raft_c);
                             let sh = req_shutdown.clone();
@@ -111,9 +167,28 @@ pub(crate) fn spawn_client_mtls_server(
                         let conn_fut = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                             .adaptive_window(true)
                             .serve_connection(TokioIo::new(tls_stream), svc);
-                        tokio::select! {
-                            _ = conn_shutdown.changed() => {}
-                            _ = conn_fut => {}
+                        tokio::pin!(conn_fut);
+                        loop {
+                            tokio::select! {
+                                _ = conn_shutdown.changed() => break,
+                                _ = &mut conn_fut => break,
+                                () = &mut expiry => break,
+                                changed = conn_tls_rx.changed() => {
+                                    if changed.is_err()
+                                        || conn_tls_rx
+                                            .borrow()
+                                            .client_verifier
+                                            .verify_client_cert(
+                                                &peer_certs[0],
+                                                &peer_certs[1..],
+                                                UnixTime::now(),
+                                            )
+                                            .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     });
                 }
@@ -122,7 +197,7 @@ pub(crate) fn spawn_client_mtls_server(
         conns.abort_all();
         while conns.join_next().await.is_some() {}
     });
-    Ok(handle)
+    Ok((tls_tx, handle))
 }
 
 async fn route_client_h2_request(

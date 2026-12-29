@@ -15,10 +15,12 @@ use super::state::Machine;
 use openraft::network::RaftNetworkFactory;
 use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::{Config, Raft, ReadPolicy, SnapshotPolicy};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use proposal::Proposal;
+use rustls::server::danger::ClientCertVerifier;
 use tokio::sync::{Semaphore, mpsc, watch};
 use windlord::quinn::ProbTelemetryCollector;
+use zilliax::CertificateInfo;
 
 use crate::proto::{
     ChoFastRequest, ChoFastResponse, ChoWireError, ClusterMember, LeaseGrantRequest,
@@ -27,13 +29,24 @@ use crate::proto::{
 };
 use crate::storage::{ChoCongestionController, MvccEngine, RegionWal, StorageError};
 
-use crate::raft::transport::{PeerClient, spawn_peer_server};
+use crate::raft::transport::{
+    PeerClient, PeerClientTlsState, build_peer_server_tls_state, spawn_peer_server_with_reload,
+};
 use crate::raft::types::{
     AppliedOutcome, RaftCommand, RaftConfig, RaftError, RaftRole, RaftTlsMaterial,
 };
 use crate::raft::watch::{WatchHub, WatchSubscription};
 
 const MIN_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) struct PreparedRaftTlsReload {
+    server_cfg: quinn::ServerConfig,
+    client_verifier: Arc<dyn ClientCertVerifier>,
+    client_state: PeerClientTlsState,
+    info: CertificateInfo,
+}
+
+type PeerReloadHandle = (quinn::Endpoint, watch::Sender<Arc<dyn ClientCertVerifier>>);
 
 #[doc = "The client-facing handle for one `OpenRaft` group."]
 pub struct RaftNode {
@@ -49,6 +62,9 @@ pub struct RaftNode {
     queued_bytes: Arc<Semaphore>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     ready: watch::Sender<bool>,
+    wan_telemetry: Arc<ProbTelemetryCollector>,
+    peer_reload: Mutex<Option<PeerReloadHandle>>,
+    peer_cert_info: RwLock<Option<CertificateInfo>>,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     failure: Mutex<Option<String>>,
 }
@@ -141,6 +157,9 @@ impl RaftNode {
             proposals,
             shutdown_tx,
             ready,
+            wan_telemetry: Arc::clone(&wan_telemetry),
+            peer_reload: Mutex::new(None),
+            peer_cert_info: RwLock::new(None),
             failure: Mutex::default(),
             receiving: tokio::sync::Mutex::default(),
             queued_bytes: Arc::new(Semaphore::new(proposal::QUEUE_BYTES)),
@@ -150,7 +169,7 @@ impl RaftNode {
             let _ = node.consensus.shutdown().await;
             return Err(error);
         }
-        let server = spawn_peer_server(
+        let peer_ctrl = spawn_peer_server_with_reload(
             peer_udp_socket,
             tls,
             node.cfg.peer_max_window_bytes,
@@ -158,8 +177,10 @@ impl RaftNode {
             node.clone(),
             shutdown_rx.clone(),
         )?;
+        *node.peer_cert_info.write() = Some(peer_ctrl.info);
+        *node.peer_reload.lock() = Some((peer_ctrl.endpoint, peer_ctrl.verifier_tx));
         *node.bg_tasks.lock() = vec![
-            server,
+            peer_ctrl.task,
             tokio::spawn(node.clone().run_proposals(receiver)),
             tokio::spawn(node.clone().run_lease_and_compaction_loop(shutdown_rx)),
             tokio::spawn(node.clone().monitor()),
@@ -252,6 +273,7 @@ impl RaftNode {
     /// Returns [`RaftError`] if final storage flush fails.
     pub async fn shutdown(&self) -> Result<(), RaftError> {
         self.request_stop();
+        *self.peer_reload.lock() = None;
         self.network.client.close_all();
         let tasks = std::mem::take(&mut *self.bg_tasks.lock());
         for task in tasks {
@@ -309,7 +331,53 @@ impl RaftNode {
     /// Returns the lock-free `windlord::quinn` `SSCP-PROB` WAN telemetry collector for `:2380`.
     #[must_use]
     pub fn wan_telemetry(&self) -> &Arc<ProbTelemetryCollector> {
-        self.network.client.wan_telemetry()
+        &self.wan_telemetry
+    }
+
+    /// Returns the active `:2380` peer leaf certificate metadata, if started.
+    #[must_use]
+    pub fn peer_certificate_info(&self) -> Option<CertificateInfo> {
+        self.peer_cert_info.read().clone()
+    }
+
+    pub(crate) fn prepare_tls_reload(
+        &self,
+        tls: &RaftTlsMaterial,
+    ) -> Result<PreparedRaftTlsReload, RaftError> {
+        let (server_cfg, client_verifier, info) = build_peer_server_tls_state(
+            tls,
+            self.cfg.peer_max_window_bytes,
+            Arc::clone(&self.wan_telemetry),
+        )?;
+        let client_state = self.network.client.prepare_reload(tls)?;
+        Ok(PreparedRaftTlsReload {
+            server_cfg,
+            client_verifier,
+            client_state,
+            info,
+        })
+    }
+
+    pub(crate) fn apply_tls_reload(&self, prepared: PreparedRaftTlsReload) -> CertificateInfo {
+        let guard = self.peer_reload.lock();
+        if let Some((endpoint, verifier_tx)) = guard.as_ref() {
+            endpoint.set_server_config(Some(prepared.server_cfg));
+            verifier_tx.send_replace(prepared.client_verifier);
+        }
+        let _ = self.network.client.apply_reload(prepared.client_state);
+        *self.peer_cert_info.write() = Some(prepared.info.clone());
+        prepared.info
+    }
+
+    /// Validates and atomically replaces `:2380` QUIC peer server/client mTLS credentials and CRL
+    /// verifier without interrupting valid connections.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RaftError::Tls`] without modifying active credentials if `tls` is invalid.
+    pub fn reload_tls(&self, tls: &RaftTlsMaterial) -> Result<CertificateInfo, RaftError> {
+        let prepared = self.prepare_tls_reload(tls)?;
+        Ok(self.apply_tls_reload(prepared))
     }
 
     /// Returns the live QUIC smoothed RTT observed to any active peer matching `peer_urls`.

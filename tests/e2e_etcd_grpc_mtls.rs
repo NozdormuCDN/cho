@@ -34,13 +34,14 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Frame;
 use hyper::client::conn::http2::SendRequest;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::ServerName;
 use tempfile::tempdir;
+use time::OffsetDateTime;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
+use zilliax::{Algorithm, Authority, Identity, Profile, normalize_name};
 
 #[allow(clippy::struct_field_names)]
 struct TestPki {
@@ -52,36 +53,39 @@ struct TestPki {
 }
 
 fn generate_pki() -> TestPki {
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut ca_params = CertificateParams::new(vec!["cho-test-ca".to_owned()]).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let issuer = Issuer::new(ca_params, ca_key);
-
-    let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let srv_params =
-        CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()]).unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
-
-    let cli_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let cli_params = CertificateParams::new(vec!["cho-k8s-apiserver".to_owned()]).unwrap();
-    let cli_cert = cli_params.signed_by(&cli_key, &issuer).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let authority = Authority::generate("cho-test", Algorithm::P256, now).unwrap();
+    let peer_id = Identity {
+        profile: Profile::Peer,
+        names: ["127.0.0.1", "localhost"]
+            .into_iter()
+            .map(|n| normalize_name(n).unwrap())
+            .collect(),
+        common_name: Some("cho-test-server".to_owned()),
+        organization: Some("cho:peers".to_owned()),
+        ..Identity::new(Profile::Peer)
+    };
+    let srv_bundle = authority.issuer.issue(&peer_id, now).unwrap();
+    let cli_bundle = authority
+        .issuer
+        .issue(&Identity::client("cho-k8s-apiserver").unwrap(), now)
+        .unwrap();
 
     TestPki {
-        ca_pem: ca_cert.pem().into_bytes(),
-        server_cert_pem: srv_cert.pem().into_bytes(),
-        server_key_pem: srv_key.serialize_pem().into_bytes(),
-        client_cert_pem: cli_cert.pem().into_bytes(),
-        client_key_pem: cli_key.serialize_pem().into_bytes(),
+        ca_pem: authority.root_pem().as_bytes().to_vec(),
+        server_cert_pem: srv_bundle.chain.pem().as_bytes().to_vec(),
+        server_key_pem: srv_bundle.key_pem().as_bytes().to_vec(),
+        client_cert_pem: cli_bundle.chain.pem().as_bytes().to_vec(),
+        client_key_pem: cli_bundle.key_pem().as_bytes().to_vec(),
     }
 }
 
 async fn connect_raw_grpc_h2(addr: SocketAddr, pki: &TestPki) -> SendRequest<Full<Bytes>> {
-    let mat = RaftTlsMaterial {
-        ca_pem: pki.ca_pem.clone(),
-        cert_pem: pki.client_cert_pem.clone(),
-        key_pem: Zeroizing::new(pki.client_key_pem.clone()),
-    };
+    let mat = RaftTlsMaterial::new(
+        pki.ca_pem.clone(),
+        pki.client_cert_pem.clone(),
+        Zeroizing::new(pki.client_key_pem.clone()),
+    );
     let tls_cfg = cho::raft::build_mtls_client_config(&mat).unwrap();
     let connector = TlsConnector::from(tls_cfg);
     let tcp = TcpStream::connect(addr).await.unwrap();
@@ -194,11 +198,11 @@ async fn etcd_v3_mtls_rejection_kv_cas_lease_expiration_and_maintenance() {
 
     let mut cfg = ChoNodeConfig::single_node(
         tmp.path().join("node1"),
-        ChoTlsConfig {
-            ca_pem: pki.ca_pem.clone(),
-            cert_pem: pki.server_cert_pem.clone(),
-            key_pem: Zeroizing::new(pki.server_key_pem.clone()),
-        },
+        ChoTlsConfig::new(
+            pki.ca_pem.clone(),
+            pki.server_cert_pem.clone(),
+            Zeroizing::new(pki.server_key_pem.clone()),
+        ),
     );
     cfg.grpc_listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
     cfg.peer_listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -209,11 +213,11 @@ async fn etcd_v3_mtls_rejection_kv_cas_lease_expiration_and_maintenance() {
 
     // 1. Rogue client certificate signed by an untrusted CA MUST be rejected by WebPkiClientVerifier!
     {
-        let rogue_mat = RaftTlsMaterial {
-            ca_pem: pki.ca_pem.clone(),
-            cert_pem: rogue_pki.client_cert_pem.clone(),
-            key_pem: Zeroizing::new(rogue_pki.client_key_pem.clone()),
-        };
+        let rogue_mat = RaftTlsMaterial::new(
+            pki.ca_pem.clone(),
+            rogue_pki.client_cert_pem.clone(),
+            Zeroizing::new(rogue_pki.client_key_pem.clone()),
+        );
         let rogue_cfg = cho::raft::build_mtls_client_config(&rogue_mat).unwrap();
         let connector = TlsConnector::from(rogue_cfg);
         let tcp = TcpStream::connect(grpc_addr).await.unwrap();
@@ -389,11 +393,11 @@ async fn etcd_v3_mtls_rejection_kv_cas_lease_expiration_and_maintenance() {
 
     // Exercise LeaseKeepAlive bidirectional stream once
     {
-        let mat = RaftTlsMaterial {
-            ca_pem: pki.ca_pem.clone(),
-            cert_pem: pki.client_cert_pem.clone(),
-            key_pem: Zeroizing::new(pki.client_key_pem.clone()),
-        };
+        let mat = RaftTlsMaterial::new(
+            pki.ca_pem.clone(),
+            pki.client_cert_pem.clone(),
+            Zeroizing::new(pki.client_key_pem.clone()),
+        );
         let tls_cfg = cho::raft::build_mtls_client_config(&mat).unwrap();
         let connector = TlsConnector::from(tls_cfg);
         let tcp = TcpStream::connect(grpc_addr).await.unwrap();
@@ -526,11 +530,11 @@ async fn etcd_v3_grpc_watch_bidirectional_lag_recovery_and_compacted_cancel() {
 
     let mut cfg = ChoNodeConfig::single_node(
         tmp.path().join("node_watch"),
-        ChoTlsConfig {
-            ca_pem: pki.ca_pem.clone(),
-            cert_pem: pki.server_cert_pem.clone(),
-            key_pem: Zeroizing::new(pki.server_key_pem.clone()),
-        },
+        ChoTlsConfig::new(
+            pki.ca_pem.clone(),
+            pki.server_cert_pem.clone(),
+            Zeroizing::new(pki.server_key_pem.clone()),
+        ),
     );
     cfg.grpc_listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
     cfg.peer_listen_addr = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -542,11 +546,11 @@ async fn etcd_v3_grpc_watch_bidirectional_lag_recovery_and_compacted_cancel() {
     let mut unary_h2 = connect_raw_grpc_h2(grpc_addr, &pki).await;
 
     // Open bidirectional `/etcdserverpb.Watch/Watch` HTTP/2 stream
-    let mat = RaftTlsMaterial {
-        ca_pem: pki.ca_pem.clone(),
-        cert_pem: pki.client_cert_pem.clone(),
-        key_pem: Zeroizing::new(pki.client_key_pem.clone()),
-    };
+    let mat = RaftTlsMaterial::new(
+        pki.ca_pem.clone(),
+        pki.client_cert_pem.clone(),
+        Zeroizing::new(pki.client_key_pem.clone()),
+    );
     let tls_cfg = Arc::clone(&cho::raft::build_mtls_client_config(&mat).unwrap());
     let connector = TlsConnector::from(tls_cfg);
     let tcp = TcpStream::connect(grpc_addr).await.unwrap();

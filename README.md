@@ -29,7 +29,10 @@ Configure [node identity, storage, TLS and the initial peer roster](src/server/c
 cho ctl put /app/config '{"region":"global"}'
 cho ctl get /app/ --prefix
 cho ctl status
+cho pki init --pki-dir /etc/cho/pki
 ```
+
+Cluster TLS trust, constrained intermediate signing, CRL revocation, and zero-downtime rotation are backed by `zilliax`. Run `cho pki` to provision and rotate standalone clusters, and reload credentials in place via `SIGHUP` (`cho daemon`) or `ChoNodeHandle::reload_tls`.
 
 ## Library
 

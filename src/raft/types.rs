@@ -69,7 +69,7 @@ pub enum AppliedOutcome {
     LeaseRevoke(LeaseRevokeResponse),
 }
 
-/// PEM-encoded mTLS certificate authority, leaf certificate, and zeroized private key.
+/// PEM-encoded mTLS certificate authority, leaf certificate, zeroized private key, and optional CRL.
 #[derive(Clone)]
 pub struct RaftTlsMaterial {
     /// Cluster CA certificate PEM bytes.
@@ -78,6 +78,28 @@ pub struct RaftTlsMaterial {
     pub cert_pem: Vec<u8>,
     /// Node/peer private key PEM bytes (zeroized on drop).
     pub key_pem: Zeroizing<Vec<u8>>,
+    /// Optional PEM-encoded CRL bundle used to enforce end-entity revocation.
+    pub crl_pem: Option<Vec<u8>>,
+}
+
+impl RaftTlsMaterial {
+    /// Constructs [`RaftTlsMaterial`] with no CRL bundle configured.
+    #[must_use]
+    pub const fn new(ca_pem: Vec<u8>, cert_pem: Vec<u8>, key_pem: Zeroizing<Vec<u8>>) -> Self {
+        Self {
+            ca_pem,
+            cert_pem,
+            key_pem,
+            crl_pem: None,
+        }
+    }
+
+    /// Attaches a PEM-encoded CRL bundle for end-entity revocation checks.
+    #[must_use]
+    pub fn with_crl_pem(mut self, crl_pem: Vec<u8>) -> Self {
+        self.crl_pem = Some(crl_pem);
+        self
+    }
 }
 
 impl std::fmt::Debug for RaftTlsMaterial {
@@ -85,6 +107,7 @@ impl std::fmt::Debug for RaftTlsMaterial {
         f.debug_struct("RaftTlsMaterial")
             .field("ca_pem_len", &self.ca_pem.len())
             .field("cert_pem_len", &self.cert_pem.len())
+            .field("has_crl", &self.crl_pem.is_some())
             .finish_non_exhaustive()
     }
 }

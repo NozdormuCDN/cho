@@ -10,8 +10,10 @@
 //!   `windlord::prob` NVMe congestion controller.
 //! - `raft`: `OpenRaft` consensus, linearizable `ReadIndex`, zero-gap `WatchHub`, and native
 //!   `:2380` QUIC peer transport backed by `windlord::quinn`.
-//! - `server`: node lifecycle handle, `:2379` `etcd v3` mTLS gRPC server, and UDS fast-path server.
-//! - `cli`: `cho` daemon & `cho ctl` command-line binary.
+//! - `server`: node lifecycle handle, `:2379` `etcd v3` mTLS gRPC server, UDS fast-path server,
+//!   and zero-downtime TLS/CRL hot-reload ([`ChoNodeHandle::reload_tls`]).
+//! - `cli`: `cho` daemon (with `SIGHUP` TLS/CRL reload), `cho ctl`, and `zilliax`-backed
+//!   `cho pki` command-line binary.
 //! - `mimalloc`: `mimalloc` global allocator for the `cho` binary.
 
 #[cfg(feature = "proto")]

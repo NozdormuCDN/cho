@@ -25,11 +25,12 @@ use cho::proto::{ClusterMember, PutRequest, RangeRequest, prefix_range_end};
 use cho::storage::EncryptMode;
 use cho::{ChoNodeConfig, ChoNodeHandle, ChoTlsConfig};
 use parking_lot::Mutex;
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256};
 use tempfile::tempdir;
+use time::OffsetDateTime;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
+use zilliax::{Algorithm, Authority, Identity, Profile, normalize_name};
 
 struct WanPki {
     ca_pem: Vec<u8>,
@@ -39,35 +40,35 @@ struct WanPki {
 }
 
 fn generate_wan_pki() -> WanPki {
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut ca_params = CertificateParams::new(vec!["cho-wan-ca".to_owned()]).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let issuer = Issuer::new(ca_params, ca_key);
-
-    let node_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let node_cert = CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-        .unwrap()
-        .signed_by(&node_key, &issuer)
-        .unwrap();
-
-    let cli_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let cli_cert = CertificateParams::new(vec!["cho-wan-client".to_owned()])
-        .unwrap()
-        .signed_by(&cli_key, &issuer)
-        .unwrap();
-
-    let ca_pem = ca_cert.pem().into_bytes();
-    let node_tls = ChoTlsConfig {
-        ca_pem: ca_pem.clone(),
-        cert_pem: node_cert.pem().into_bytes(),
-        key_pem: Zeroizing::new(node_key.serialize_pem().into_bytes()),
+    let now = OffsetDateTime::now_utc();
+    let authority = Authority::generate("cho-wan", Algorithm::P256, now).unwrap();
+    let node_id = Identity {
+        profile: Profile::Peer,
+        names: ["127.0.0.1", "localhost"]
+            .into_iter()
+            .map(|n| normalize_name(n).unwrap())
+            .collect(),
+        common_name: Some("cho-wan-node".to_owned()),
+        organization: Some("cho:peers".to_owned()),
+        ..Identity::new(Profile::Peer)
     };
+    let node_bundle = authority.issuer.issue(&node_id, now).unwrap();
+    let cli_bundle = authority
+        .issuer
+        .issue(&Identity::client("cho-wan-client").unwrap(), now)
+        .unwrap();
+
+    let ca_pem = authority.root_pem().as_bytes().to_vec();
+    let node_tls = ChoTlsConfig::new(
+        ca_pem.clone(),
+        node_bundle.chain.pem().as_bytes().to_vec(),
+        Zeroizing::new(node_bundle.key_pem().as_bytes().to_vec()),
+    );
     WanPki {
         ca_pem,
         node_tls,
-        client_cert_pem: cli_cert.pem().into_bytes(),
-        client_key_pem: cli_key.serialize_pem().into_bytes(),
+        client_cert_pem: cli_bundle.chain.pem().as_bytes().to_vec(),
+        client_key_pem: cli_bundle.key_pem().as_bytes().to_vec(),
     }
 }
 

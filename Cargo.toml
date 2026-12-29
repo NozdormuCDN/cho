@@ -41,8 +41,11 @@ client = [
     "dep:parking_lot",
     "dep:rustls",
     "dep:rustls-pki-types",
+    "dep:time",
     "dep:tokio-rustls",
     "dep:url",
+    "dep:zilliax",
+    "zilliax/listener",
 ]
 storage = [
     "proto",
@@ -66,7 +69,10 @@ raft = [
     "dep:rustls",
     "dep:rustls-pki-types",
     "dep:socket2",
+    "dep:time",
     "dep:url",
+    "dep:zilliax",
+    "zilliax/listener",
     "windlord/quinn",
 ]
 server = [
@@ -85,6 +91,7 @@ cli = [
     "dep:clap",
     "dep:serde_json",
     "dep:tracing-subscriber",
+    "zilliax/store",
 ]
 
 [dependencies]
@@ -113,6 +120,7 @@ serde_bytes = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
@@ -121,10 +129,12 @@ tracing-subscriber = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 windlord = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
+zilliax = { workspace = true, optional = true }
 
 [dev-dependencies]
-rcgen.workspace = true
 tempfile.workspace = true
+time.workspace = true
+zilliax = { workspace = true, features = ["listener", "store"] }
 
 [[test]]
 name = "e2e_client_uds_and_failover"
@@ -141,6 +151,10 @@ required-features = ["server"]
 [[test]]
 name = "e2e_wan_cross_continent"
 required-features = ["server"]
+
+[[test]]
+name = "e2e_zilliax_pki"
+required-features = ["server", "cli"]
 
 [lints]
 workspace = true
@@ -162,6 +176,7 @@ repository = "https://github.com/NozdormuCDN/cho"
 [workspace.dependencies]
 # Layer-0 fixed-point congestion control & QUIC SSCP-PROB adapter (MITNC-1.0)
 windlord = { version = "0.2.0", default-features = false }
+zilliax = { version = "0.9.0", default-features = false }
 
 # Serialization, framing, and safety primitives
 bytes = "1.12"
@@ -173,6 +188,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+time = "0.3.55"
 toml = "1.2"
 zeroize = { version = "1.9", features = ["derive"] }
 
@@ -180,7 +196,6 @@ zeroize = { version = "1.9", features = ["derive"] }
 aws-lc-rs = "1.19"
 quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio", "bloom"] }
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs", "bloom"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = { version = "1.16", features = ["std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }

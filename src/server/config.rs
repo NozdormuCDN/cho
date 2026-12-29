@@ -65,7 +65,7 @@ pub enum ChoError {
     Config(String),
 }
 
-/// mTLS certificate authority, server/peer leaf certificate, and zeroized private key PEM material.
+/// mTLS certificate authority, server/peer leaf certificate, zeroized private key, and optional CRL PEM material.
 #[derive(Clone)]
 pub struct ChoTlsConfig {
     /// PEM-encoded cluster CA root certificate(s) used to verify both peers and `:2379` clients.
@@ -74,6 +74,8 @@ pub struct ChoTlsConfig {
     pub cert_pem: Vec<u8>,
     /// PEM-encoded node private key (zeroized on drop).
     pub key_pem: Zeroizing<Vec<u8>>,
+    /// Optional PEM-encoded CRL bundle used to enforce end-entity revocation.
+    pub crl_pem: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for ChoTlsConfig {
@@ -81,11 +83,30 @@ impl std::fmt::Debug for ChoTlsConfig {
         f.debug_struct("ChoTlsConfig")
             .field("ca_pem_len", &self.ca_pem.len())
             .field("cert_pem_len", &self.cert_pem.len())
+            .field("has_crl", &self.crl_pem.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl ChoTlsConfig {
+    /// Constructs [`ChoTlsConfig`] with no CRL bundle configured.
+    #[must_use]
+    pub const fn new(ca_pem: Vec<u8>, cert_pem: Vec<u8>, key_pem: Zeroizing<Vec<u8>>) -> Self {
+        Self {
+            ca_pem,
+            cert_pem,
+            key_pem,
+            crl_pem: None,
+        }
+    }
+
+    /// Attaches a PEM-encoded CRL bundle for end-entity revocation checks.
+    #[must_use]
+    pub fn with_crl_pem(mut self, crl_pem: Vec<u8>) -> Self {
+        self.crl_pem = Some(crl_pem);
+        self
+    }
+
     /// Loads PEM-encoded CA, certificate, and private key files from disk.
     ///
     /// # Errors
@@ -96,13 +117,41 @@ impl ChoTlsConfig {
         cert_path: impl AsRef<Path>,
         key_path: impl AsRef<Path>,
     ) -> Result<Self, ChoError> {
+        Self::from_pem_files_with_crl(ca_path, cert_path, key_path, None)
+    }
+
+    /// Loads PEM-encoded CA, certificate, private key, and optional CRL files from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChoError::Io`] if any configured file cannot be read.
+    pub fn from_pem_files_with_crl(
+        ca_path: impl AsRef<Path>,
+        cert_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        crl_path: Option<&Path>,
+    ) -> Result<Self, ChoError> {
         let ca_pem = fs::read(ca_path)?;
         let cert_pem = fs::read(cert_path)?;
         let key_pem = Zeroizing::new(fs::read(key_path)?);
+        let crl_pem = match crl_path {
+            Some(path) => {
+                let bytes = fs::read(path)?;
+                if bytes.iter().all(u8::is_ascii_whitespace) {
+                    return Err(ChoError::Config(format!(
+                        "configured CRL file {} is empty",
+                        path.display()
+                    )));
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
         Ok(Self {
             ca_pem,
             cert_pem,
             key_pem,
+            crl_pem,
         })
     }
 
@@ -111,6 +160,7 @@ impl ChoTlsConfig {
             ca_pem: self.ca_pem.clone(),
             cert_pem: self.cert_pem.clone(),
             key_pem: self.key_pem.clone(),
+            crl_pem: self.crl_pem.clone(),
         }
     }
 }
@@ -279,6 +329,9 @@ pub struct ChoDaemonToml {
     /// Server/peer private key PEM file.
     #[serde(alias = "tls_key_path")]
     pub key_file: PathBuf,
+    /// Optional PEM-encoded CRL file for peer and client revocation checks.
+    #[serde(default, alias = "crl_path")]
+    pub crl_file: Option<PathBuf>,
     /// Optional at-rest `AES-256-GCM` encryption mode (auto-selects `SecretsOnly` when `kek_file` is set).
     #[serde(default)]
     pub encrypt_mode: Option<EncryptMode>,
@@ -360,6 +413,20 @@ impl ChoDaemonToml {
         toml::from_str(raw).map_err(|e| ChoError::Config(format!("TOML parse error: {e}")))
     }
 
+    /// Loads the configured CA, certificate, private key, and optional CRL PEM files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChoError::Io`] if any configured file cannot be read.
+    pub fn load_tls_config(&self) -> Result<ChoTlsConfig, ChoError> {
+        ChoTlsConfig::from_pem_files_with_crl(
+            &self.ca_file,
+            &self.cert_file,
+            &self.key_file,
+            self.crl_file.as_deref(),
+        )
+    }
+
     /// Resolves TLS credentials, Day-0 CSPRNG KEK material, hostname, and advertised URLs into a
     /// ready-to-boot [`ChoNodeConfig`].
     ///
@@ -367,7 +434,7 @@ impl ChoDaemonToml {
     ///
     /// Returns [`ChoError`] if TLS files cannot be read or KEK loading/generation fails.
     pub fn into_node_config(self) -> Result<ChoNodeConfig, ChoError> {
-        let tls = ChoTlsConfig::from_pem_files(&self.ca_file, &self.cert_file, &self.key_file)?;
+        let tls = self.load_tls_config()?;
         let fresh = is_fresh_volume(&self.data_dir)?;
         let (encrypt_mode, encryption_key) = self.encryption(fresh && self.auto_generate_kek)?;
 

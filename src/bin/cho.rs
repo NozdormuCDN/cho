@@ -12,6 +12,8 @@ use clap::{Args, Parser, Subcommand};
 
 #[path = "cho/notify.rs"]
 mod notify;
+#[path = "cho/pki.rs"]
+mod pki;
 #[path = "cho/storage.rs"]
 mod storage;
 
@@ -45,6 +47,8 @@ enum TopCommand {
         about = "Check offline release and persistent state compatibility"
     )]
     Storage(storage::Action),
+    #[command(about = "Manage standalone cluster PKI (Zilliax-backed root, signer, leaves, CRL)")]
+    Pki(pki::PkiArgs),
 }
 
 #[derive(Debug, Args)]
@@ -179,6 +183,7 @@ async fn main() -> ExitCode {
         TopCommand::Daemon { config } => run_daemon(&config).await,
         TopCommand::Ctl(args) => run_ctl(args).await,
         TopCommand::Storage(action) => action.run(),
+        TopCommand::Pki(args) => args.run(),
     };
 
     match res {
@@ -207,6 +212,7 @@ async fn run_daemon(config_path: &Path) -> Result<(), ChoError> {
         tokio::select! {
             () = wait_for_shutdown_signal() => {}
             () = handle.raft().stopping() => {}
+            () = watch_sighup_reloads(config_path, &handle) => {}
         }
     };
     let result = if let Some(supervisor) = supervisor {
@@ -222,6 +228,38 @@ async fn run_daemon(config_path: &Path) -> Result<(), ChoError> {
     };
     handle.shutdown().await?;
     result
+}
+
+#[cfg(unix)]
+async fn watch_sighup_reloads(config_path: &Path, handle: &ChoNodeHandle) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(mut sighup) = signal(SignalKind::hangup()) else {
+        return std::future::pending().await;
+    };
+    while sighup.recv().await.is_some() {
+        let reloaded = ChoDaemonToml::from_toml_path(config_path)
+            .and_then(|d| d.load_tls_config())
+            .and_then(|tls| handle.reload_tls(&tls));
+        match reloaded {
+            Ok(info) => {
+                tracing::info!(
+                    fingerprint = %info.fingerprint,
+                    serial = %info.serial,
+                    not_after = info.not_after,
+                    "reloaded cho mTLS credentials"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "deferred cho mTLS reload; retaining active credentials");
+            }
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+#[cfg(not(unix))]
+async fn watch_sighup_reloads(_config_path: &Path, _handle: &ChoNodeHandle) {
+    std::future::pending::<()>().await;
 }
 
 async fn wait_for_shutdown_signal() {

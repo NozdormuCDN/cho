@@ -11,7 +11,7 @@ use crate::task_error::TaskError;
 
 const ALLOWED_SYS_CRATES: &[&str] = &["aws-lc-sys", "linux-raw-sys"];
 
-const FIRST_PARTY_MITNC_CRATES: &[&str] = &["windlord", "dredge-ng", "lers-acme"];
+const FIRST_PARTY_MITNC_CRATES: &[&str] = &["windlord", "dredge-ng", "zilliax"];
 
 const ALWAYS_BANNED_CRATES: &[&str] = &[
     "openssl",

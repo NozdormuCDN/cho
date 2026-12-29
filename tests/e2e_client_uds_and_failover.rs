@@ -14,43 +14,45 @@ use cho::proto::{
 };
 use cho::storage::EncryptMode;
 use cho::{ChoNodeConfig, ChoNodeHandle, ChoTlsConfig};
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256};
 use tempfile::tempdir;
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
+use zilliax::{Algorithm, Authority, Identity, Profile, normalize_name};
 
 #[path = "e2e_client_uds_and_failover/lifecycle.rs"]
 mod lifecycle;
 
 fn make_tls_bundle() -> (ChoTlsConfig, Vec<u8>, Vec<u8>, Vec<u8>) {
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut ca_params = CertificateParams::new(vec!["cho-ca".to_owned()]).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let issuer = Issuer::new(ca_params, ca_key);
-
-    let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let srv_cert = CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-        .unwrap()
-        .signed_by(&srv_key, &issuer)
+    let now = OffsetDateTime::now_utc();
+    let authority = Authority::generate("cho-cluster", Algorithm::P256, now).unwrap();
+    let peer_id = Identity {
+        profile: Profile::Peer,
+        names: ["127.0.0.1", "localhost"]
+            .into_iter()
+            .map(|n| normalize_name(n).unwrap())
+            .collect(),
+        common_name: Some("cho-server".to_owned()),
+        organization: Some("cho:peers".to_owned()),
+        ..Identity::new(Profile::Peer)
+    };
+    let srv_bundle = authority.issuer.issue(&peer_id, now).unwrap();
+    let cli_bundle = authority
+        .issuer
+        .issue(&Identity::client("bob-server").unwrap(), now)
         .unwrap();
 
-    let cli_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let cli_cert = CertificateParams::new(vec!["bob-server".to_owned()])
-        .unwrap()
-        .signed_by(&cli_key, &issuer)
-        .unwrap();
-
-    let ca_pem = ca_cert.pem().into_bytes();
+    let ca_pem = authority.root_pem().as_bytes().to_vec();
     let tls = ChoTlsConfig {
         ca_pem: ca_pem.clone(),
-        cert_pem: srv_cert.pem().into_bytes(),
-        key_pem: Zeroizing::new(srv_key.serialize_pem().into_bytes()),
+        cert_pem: srv_bundle.chain.pem().as_bytes().to_vec(),
+        key_pem: Zeroizing::new(srv_bundle.key_pem().as_bytes().to_vec()),
+        crl_pem: None,
     };
     (
         tls,
         ca_pem,
-        cli_cert.pem().into_bytes(),
-        cli_key.serialize_pem().into_bytes(),
+        cli_bundle.chain.pem().as_bytes().to_vec(),
+        cli_bundle.key_pem().as_bytes().to_vec(),
     )
 }
 

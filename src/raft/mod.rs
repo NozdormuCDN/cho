@@ -31,11 +31,10 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rcgen::{
-        BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
-    };
     use tempfile::tempdir;
+    use time::OffsetDateTime;
     use zeroize::Zeroizing;
+    use zilliax::{Algorithm, Authority, Identity, Profile, normalize_name};
 
     use super::*;
     use crate::proto::{
@@ -45,22 +44,22 @@ pub(crate) mod tests {
     use crate::storage::{ChoCongestionController, MvccConfig, MvccEngine, RegionWal};
 
     pub(crate) fn test_tls_material() -> RaftTlsMaterial {
-        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut ca_params = CertificateParams::new(vec!["cho-raft-ca".to_owned()]).unwrap();
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-        let issuer = Issuer::new(ca_params, ca_key);
-
-        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let leaf_cert = CertificateParams::new(vec!["127.0.0.1".to_owned()])
-            .unwrap()
-            .signed_by(&leaf_key, &issuer)
-            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let authority = Authority::generate("cho-raft", Algorithm::P256, now).unwrap();
+        let peer_id = Identity {
+            profile: Profile::Peer,
+            names: [normalize_name("127.0.0.1").unwrap()].into_iter().collect(),
+            common_name: Some("cho-test-node".to_owned()),
+            organization: Some("cho:peers".to_owned()),
+            ..Identity::new(Profile::Peer)
+        };
+        let bundle = authority.issuer.issue(&peer_id, now).unwrap();
 
         RaftTlsMaterial {
-            ca_pem: ca_cert.pem().into_bytes(),
-            cert_pem: leaf_cert.pem().into_bytes(),
-            key_pem: Zeroizing::new(leaf_key.serialize_pem().into_bytes()),
+            ca_pem: authority.root_pem().as_bytes().to_vec(),
+            cert_pem: bundle.chain.pem().as_bytes().to_vec(),
+            key_pem: Zeroizing::new(bundle.key_pem().as_bytes().to_vec()),
+            crl_pem: None,
         }
     }
 
