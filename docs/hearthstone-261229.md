@@ -18,11 +18,11 @@ Budget memory for live values, retained versions, pending writes and pinned snap
 
 Run a homogeneous OpenRaft group on fresh or verified compatible volumes. Use the same [peer protocol][peer] and [reader epoch][format] on every member. Initialize a fresh group with the lowest initial voter. Add members as learners and promote them after catch-up. [Membership API][membership]
 
-The [ordered log][failure] persists votes, committed log identities and purge boundaries. Size the [replication window][pipeline] with `max_pipeline_inflight`. Heartbeat requests use independent streams on the same QUIC connection. For long-haul links set `peer_profile = "wan"` consistently across members. Check the [timing profile][timing] against round trips and packet loss before activation.
+The [ordered log][failure] persists votes, log entries and purge boundaries. It carries the committed watermark into the next WAL sync. A member whose durable log extends past its durable watermark stays unready and returns `Unavailable` for state, watch and lease operations while peer replication and status remain available, until [recovery][recovery] confirms and applies the cluster commit. A clean shutdown persists the final watermark before exit. Size the [replication window][pipeline] with `max_pipeline_inflight`. Heartbeat requests use independent streams on the same QUIC connection. For long-haul links set `peer_profile = "wan"` consistently across members. Check the [timing profile][timing] against round trips and packet loss before activation.
 
 Stop on a failed manifest or checkpoint check. Preserve incompatible volumes offline. Any offline conversion must preserve the applied log identity, membership, encrypted values, lease grants and [retained Watch history][snapshots] in both directions before cutover.
 
-Require a current quorum for [KeepAlive][leases]. Retry an unavailable renewal through the current leader and check the lease and attached keys after a takeover.
+Leader [KeepAlive][leases] confirms through the local leader lease and falls back to `ReadIndex` when the lease cache is absent or stale. The leader lease assumes bounded clock drift below the configured [election timeout][timing]. Retry an unavailable renewal through the current leader and check the lease and attached keys after a takeover.
 
 ## Per-node handoff
 
@@ -49,6 +49,7 @@ Treat a [persistence or apply failure][failure] as a failed handoff. Preserve th
 [probe]: ../src/server/checkpoint.rs
 [notify]: ../src/bin/cho/notify.rs
 [failure]: ../src/raft/log.rs
+[recovery]: https://docs.rs/openraft/0.10.2/openraft/raft/struct.Raft.html#method.wait_for_recovery
 [peer]: ../src/raft/tls.rs
 [membership]: ../src/raft/node/membership.rs
 [timing]: ../src/raft/types.rs

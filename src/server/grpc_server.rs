@@ -204,31 +204,41 @@ async fn handle_fast_watch(raft: Arc<RaftNode>, req: Request<Incoming>) -> Respo
         return bad;
     };
 
-    let mut sub = raft.subscribe_watch_live(create);
     let (tx, rx) = mpsc::channel(1);
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = tx.closed() => break,
-                maybe_item = sub.rx.recv() => {
-                    let Some(item) = maybe_item else {
-                        break;
-                    };
-                    let canceled = item.canceled;
-                    let Ok(encoded) = encode_fast_frame(
-                        &ChoFastResponse::WatchItem(item),
-                        DEFAULT_MAX_FAST_FRAME_BYTES,
-                    ) else {
-                        break;
-                    };
-                    if tx.send(Ok(Frame::data(encoded))).await.is_err() || canceled {
-                        break;
+    match raft.subscribe_watch_live(create) {
+        Ok(mut sub) => {
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = tx.closed() => break,
+                        maybe_item = sub.rx.recv() => {
+                            let Some(item) = maybe_item else {
+                                break;
+                            };
+                            let canceled = item.canceled;
+                            let Ok(encoded) = encode_fast_frame(
+                                &ChoFastResponse::WatchItem(item),
+                                DEFAULT_MAX_FAST_FRAME_BYTES,
+                            ) else {
+                                break;
+                            };
+                            if tx.send(Ok(Frame::data(encoded))).await.is_err() || canceled {
+                                break;
+                            }
+                        }
                     }
                 }
+            });
+        }
+        Err(err) => {
+            if let Ok(encoded) =
+                encode_fast_frame(&ChoFastResponse::Error(err), DEFAULT_MAX_FAST_FRAME_BYTES)
+            {
+                let _ = tx.try_send(Ok(Frame::data(encoded)));
             }
         }
-    });
+    }
 
     let mut resp = Response::new(ResponseBody::Stream(rx));
     resp.headers_mut().insert(
@@ -416,6 +426,10 @@ async fn handle_grpc_snapshot_stream(
     raft: Arc<RaftNode>,
     req: Request<Incoming>,
 ) -> Response<ResponseBody> {
+    if let Err(error) = raft.ensure_ready() {
+        let (status, message) = map_wire_error_to_grpc(&error);
+        return grpc_error_response(status, &message);
+    }
     let Ok(collected) = req.into_body().collect().await else {
         return grpc_error_response(
             GrpcStatus::InvalidArgument,
@@ -546,6 +560,10 @@ fn handle_grpc_watch_stream(
     req: Request<Incoming>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ResponseBody> {
+    if let Err(error) = raft.ensure_ready() {
+        let (status, message) = map_wire_error_to_grpc(&error);
+        return grpc_error_response(status, &message);
+    }
     let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
         let decoder = GrpcFrameDecoder::new(DEFAULT_MAX_GRPC_FRAME_BYTES);

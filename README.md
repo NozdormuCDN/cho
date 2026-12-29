@@ -23,7 +23,7 @@ cargo build --locked --release --bin cho
 target/release/cho daemon --config /etc/cho/cho.toml
 ```
 
-Configure [node identity, storage, TLS and the initial peer roster](src/server/config.rs) before startup. Follow the [volume and release procedure](docs/hearthstone-261228.md) for installation, restart and recovery.
+Configure [node identity, storage, TLS and the initial peer roster](src/server/config.rs) before startup. Follow the [volume and release procedure](docs/hearthstone-261229.md) for installation, restart and recovery.
 
 ```sh
 cho ctl put /app/config '{"region":"global"}'

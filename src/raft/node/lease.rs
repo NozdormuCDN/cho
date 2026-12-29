@@ -74,17 +74,27 @@ impl RaftNode {
         term: u64,
         id: Option<i64>,
     ) -> Result<parking_lot::MutexGuard<'_, Leases>, ChoWireError> {
-        let grant = |book: &Leases| {
-            id.and_then(|key| book.timers.get(&key))
-                .map(|timer| timer.grant_index)
-        };
-        let before = grant(&self.machine.leases.lock());
+        let before = Self::lease_grant(&self.machine.leases.lock(), id);
         self.confirm_read_index().await?;
+        self.validate_lease_confirmation(term, id, before)
+    }
+
+    fn lease_grant(book: &Leases, id: Option<i64>) -> Option<u64> {
+        id.and_then(|key| book.timers.get(&key))
+            .map(|timer| timer.grant_index)
+    }
+
+    pub(super) fn validate_lease_confirmation(
+        &self,
+        term: u64,
+        id: Option<i64>,
+        before: Option<u64>,
+    ) -> Result<parking_lot::MutexGuard<'_, Leases>, ChoWireError> {
         let mut book = self.machine.leases.lock();
         if !self.is_leader() || self.current_term() != term || *self.shutdown_tx.borrow() {
             return Err(self.not_leader_error());
         }
-        if grant(&book) != before {
+        if Self::lease_grant(&book, id) != before {
             return Err(ChoWireError::Unavailable(
                 "lease grant changed during confirmation".to_owned(),
             ));

@@ -229,6 +229,54 @@ async fn prepared_puts_publish_only_a_contiguous_prefix() {
     assert_eq!(snapshot.key_versions[0].key, first.key);
 }
 
+#[test]
+fn small_apply_completes_without_a_blocking_worker() {
+    use futures_util::stream;
+    use openraft::storage::RaftStateMachine;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (occupied_tx, occupied_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            occupied_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        occupied_rx.recv().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap(),
+        );
+        let mut machine = Machine::open(1, db, 2).unwrap();
+        let entry = Entry {
+            log_id: id(1, 0),
+            payload: EntryPayload::Normal(RaftCommand::Put(PutRequest::new(
+                b"k".to_vec(),
+                b"v".to_vec(),
+            ))),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            machine.apply(stream::iter([Ok((entry, None))])),
+        )
+        .await;
+
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        result
+            .expect("small apply blocked on the blocking pool")
+            .unwrap();
+        assert_eq!(machine.mvcc.current_revision(), 2);
+    });
+}
+
 #[tokio::test]
 async fn ordered_apply_matches_serial_across_conflicts_and_restart() {
     use crate::proto::{

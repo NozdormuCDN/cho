@@ -20,6 +20,9 @@ pub(super) type Snapshot = SnapshotOf<RaftTypes, Image>;
 pub(super) type Meta = SnapshotMetaOf<RaftTypes>;
 type Pending = io::Result<EntryResponder<RaftTypes>>;
 
+const INLINE_BATCH_ENTRIES: usize = 4;
+const INLINE_BATCH_VALUE_BYTES: usize = 16 * 1024;
+
 pub(super) enum Image {
     Pinned(crate::storage::mvcc::Root, Arc<crate::storage::ValueCipher>),
     Received(MvccSnapshotData),
@@ -79,6 +82,25 @@ impl Machine {
 
     async fn apply_batch(&self, mut batch: Vec<Pending>) -> io::Result<()> {
         while !batch.is_empty() {
+            if batch.len() <= INLINE_BATCH_ENTRIES
+                && batch.iter().all(|item| {
+                    let Ok((entry, _)) = item.as_ref() else {
+                        return true;
+                    };
+                    match &entry.payload {
+                        EntryPayload::Blank | EntryPayload::Membership(_) => true,
+                        EntryPayload::Normal(RaftCommand::Put(req)) => {
+                            req.value.len() <= INLINE_BATCH_VALUE_BYTES
+                        }
+                        EntryPayload::Normal(_) => false,
+                    }
+                })
+            {
+                batch
+                    .into_iter()
+                    .try_for_each(|item| self.publish(item?, None))?;
+                return Ok(());
+            }
             let mut keys = HashSet::new();
             let independent = batch
                 .iter()
