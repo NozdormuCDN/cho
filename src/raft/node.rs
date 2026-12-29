@@ -179,15 +179,14 @@ impl RaftNode {
             () = self.stopping() => return,
             result = self.consensus.wait_for_recovery(None) => result,
         };
+        if *self.shutdown_tx.borrow() {
+            return;
+        }
         match recovered {
-            Ok(_) if !*self.shutdown_tx.borrow() => {
+            Ok(_) => {
                 self.ready.send_replace(true);
             }
-            Ok(_) => {}
-            Err(error) if !*self.shutdown_tx.borrow() => {
-                self.halt(format!("Raft recovery stopped: {error}"));
-            }
-            Err(_) => {}
+            Err(error) => self.halt(format!("Raft recovery stopped: {error}")),
         }
     }
 
@@ -380,7 +379,10 @@ impl RaftNode {
     }
 
     /// Subscribes a zero-gap watcher on this node's [`WatchHub`].
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error while the node is stopping or recovering committed state.
     pub fn subscribe_watch(
         &self,
         req: WatchCreateRequest,
@@ -389,7 +391,10 @@ impl RaftNode {
     }
 
     /// Subscribes a zero-gap watcher reading live `current_term` dynamically from `self_arc`.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error while the node is stopping or recovering committed state.
     pub fn subscribe_watch_live(
         self: &Arc<Self>,
         req: WatchCreateRequest,
