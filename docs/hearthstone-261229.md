@@ -22,7 +22,7 @@ The [ordered log][failure] persists votes, log entries and purge boundaries. It 
 
 Stop on a failed manifest or checkpoint check. Preserve incompatible volumes offline. Any offline conversion must preserve the applied log identity, membership, encrypted values, lease grants and [retained Watch history][snapshots] in both directions before cutover.
 
-Require a current quorum for [KeepAlive][leases]. Retry an unavailable renewal through the current leader and check the lease and attached keys after a takeover.
+Leader [KeepAlive][leases] confirms through the local leader lease and falls back to `ReadIndex` when the lease cache is absent or stale. The leader lease assumes bounded clock drift below the configured [election timeout][timing]. Retry an unavailable renewal through the current leader and check the lease and attached keys after a takeover.
 
 ## Per-node handoff
 

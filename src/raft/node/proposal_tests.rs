@@ -190,19 +190,39 @@ async fn persistence_failure_aborts_waiters_and_prevents_later_writes() {
     }
 }
 
-#[tokio::test]
-async fn a_delayed_read_barrier_cannot_survive_a_term_change() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_confirmation_cannot_survive_a_term_change() {
     use crate::raft::log::Vote;
+    use crate::raft::tests::{test_tls_material, two_node_cluster};
     use futures_util::FutureExt;
     use openraft::raft::AppendEntriesRequest;
-    let dir = tempfile::tempdir().unwrap();
-    let node = single_node(&dir).await;
-    let term = node.current_term();
-    let mut delayed = std::pin::pin!(node.confirm_read_index());
+
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let tls = test_tls_material();
+    let [node1, node2] = two_node_cluster(&dirs, &tls).await;
+    let (leader, follower) = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if node1.is_leader() {
+                break (node1.clone(), node2.clone());
+            }
+            if node2.is_leader() {
+                break (node2.clone(), node1.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    follower.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(leader.is_leader());
+    let term = leader.current_term();
+    let mut delayed = std::pin::pin!(leader.confirm_read_index());
     assert!(delayed.as_mut().now_or_never().is_none());
-    node.confirm_read_index().await.unwrap();
-    let last = node.wal.hard_state().committed;
-    node.consensus
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let last = leader.mvcc().applied_state().0;
+    leader
+        .consensus
         .append_entries(AppendEntriesRequest {
             vote: Vote::new_committed(term + 1, 2),
             prev_log_id: last,
@@ -212,9 +232,10 @@ async fn a_delayed_read_barrier_cannot_survive_a_term_change() {
         .await
         .unwrap()
         .unwrap();
-    assert!(node.current_term() > term);
+    assert!(leader.current_term() > term);
     assert!(delayed.await.is_err());
-    node.shutdown().await.unwrap();
+    assert!(leader.confirm_read_index().await.is_err());
+    leader.shutdown().await.unwrap();
 }
 
 #[tokio::test]

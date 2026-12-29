@@ -39,8 +39,8 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::proto::{
-        ChoFastRequest, ChoFastResponse, PutRequest, RangeRequest, WatchCreateRequest,
-        prefix_range_end,
+        ChoFastRequest, ChoFastResponse, ClusterMember, PutRequest, RangeRequest,
+        WatchCreateRequest, prefix_range_end,
     };
     use crate::storage::{ChoCongestionController, MvccConfig, MvccEngine, RegionWal};
 
@@ -95,6 +95,56 @@ pub(crate) mod tests {
         )
         .await
         .unwrap()
+    }
+
+    pub(super) async fn two_node_cluster(
+        dirs: &[tempfile::TempDir; 2],
+        tls: &RaftTlsMaterial,
+    ) -> [Arc<RaftNode>; 2] {
+        let udp: [std::net::UdpSocket; 2] = std::array::from_fn(|_| {
+            bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap()
+        });
+        let addrs = udp.each_ref().map(|s| s.local_addr().unwrap());
+        let members = (0usize..2)
+            .map(|i| ClusterMember {
+                id: i as u64 + 1,
+                name: format!("cho-{}", i + 1),
+                peer_urls: vec![format!("quic://{}", addrs[i])],
+                client_urls: vec![format!("https://127.0.0.1:{}", 2379 + i)],
+                is_learner: false,
+            })
+            .collect::<Vec<_>>();
+        let config = |i: usize| RaftConfig {
+            node_id: i as u64 + 1,
+            node_name: format!("cho-{}", i + 1),
+            cluster_id: 42,
+            advertise_peer_urls: vec![format!("quic://{}", addrs[i])],
+            advertise_client_urls: vec![format!("https://127.0.0.1:{}", 2379 + i)],
+            initial_members: members.clone(),
+            election_timeout_min: Duration::from_millis(200),
+            election_timeout_max: Duration::from_millis(300),
+            heartbeat_interval: Duration::from_millis(40),
+            ..RaftConfig::default()
+        };
+        let open = |dir: &tempfile::TempDir| {
+            (
+                Arc::new(RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap()),
+                Arc::new(
+                    MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default())
+                        .unwrap(),
+                ),
+            )
+        };
+        let [udp1, udp2] = udp;
+        let (wal1, db1) = open(&dirs[0]);
+        let node1 = RaftNode::start(config(0), wal1, db1, Arc::default(), tls, udp1)
+            .await
+            .unwrap();
+        let (wal2, db2) = open(&dirs[1]);
+        let node2 = RaftNode::start(config(1), wal2, db2, Arc::default(), tls, udp2)
+            .await
+            .unwrap();
+        [node1, node2]
     }
 
     #[tokio::test]

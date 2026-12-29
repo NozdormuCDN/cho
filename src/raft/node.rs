@@ -95,6 +95,7 @@ impl RaftNode {
             enable_leader_restore: Some(false),
             broadcast_submitted_on_append: Some(true),
             enable_unbounded_state_machine_buffer: Some(false),
+            enable_local_lease_read: Some(true),
             install_snapshot_timeout: 30_000,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(cfg.snapshot_threshold_entries),
             max_in_snapshot_log_to_keep: cfg.snapshot_threshold_entries / 2,
@@ -644,8 +645,8 @@ impl RaftNode {
             .map_err(|e| e.to_wire_error())
     }
 
-    /// Confirms active leadership via quorum heartbeat (`0` RTT on 1-node clusters) and returns
-    /// the linearizable `read_index`.
+    /// Confirms active leadership through the local leader lease or a `ReadIndex` fallback and
+    /// returns the linearizable `read_index`.
     ///
     /// # Errors
     ///
@@ -654,20 +655,63 @@ impl RaftNode {
     pub async fn confirm_read_index(&self) -> Result<u64, ChoWireError> {
         self.ensure_ready()?;
         let term = self.current_term();
-        let read = self.consensus.ensure_linearizable(ReadPolicy::ReadIndex);
-        let barrier = tokio::time::timeout(self.commit_timeout(), read)
+        let timeout = self.commit_timeout();
+        let barrier = tokio::time::timeout(timeout, self.acquire_read_barrier())
             .await
-            .map_err(unavailable)?
-            .map_err(unavailable)?;
+            .map_err(unavailable)??;
         self.ensure_running()?;
-        if !self
-            .consensus
-            .as_leader()
-            .is_ok_and(|leader| leader.to_committed_leader_id().term == term)
+        if barrier.committed_leader_id().term != term
+            || !self
+                .consensus
+                .as_leader()
+                .is_ok_and(|leader| leader.to_committed_leader_id().term == term)
         {
             return Err(self.not_leader_error());
         }
         Ok(barrier.index() + 1)
+    }
+
+    async fn acquire_read_barrier(
+        &self,
+    ) -> Result<openraft::raft::linearizable_read::ReadLogId<RaftTypes>, ChoWireError> {
+        match self
+            .consensus
+            .get_local_read_linearizer(ReadPolicy::LeaseRead)
+            .await
+        {
+            Ok(linearizer) => {
+                let state = linearizer
+                    .await_ready(&self.consensus)
+                    .await
+                    .map_err(unavailable)?;
+                return Ok(state.read_log_id());
+            }
+            Err(openraft::errors::RaftError::APIError(
+                openraft::errors::LinearizableReadError::QuorumNotEnough(_),
+            )) => {}
+            Err(openraft::errors::RaftError::APIError(
+                openraft::errors::LinearizableReadError::ForwardToLeader(_),
+            )) => {
+                return Err(self.not_leader_error());
+            }
+            Err(error) => return Err(unavailable(error)),
+        }
+        let linearizer = match self
+            .consensus
+            .get_read_linearizer(ReadPolicy::ReadIndex)
+            .await
+        {
+            Ok(linearizer) => linearizer,
+            Err(openraft::errors::RaftError::APIError(
+                openraft::errors::LinearizableReadError::ForwardToLeader(_),
+            )) => return Err(self.not_leader_error()),
+            Err(error) => return Err(unavailable(error)),
+        };
+        let state = linearizer
+            .await_ready(&self.consensus)
+            .await
+            .map_err(unavailable)?;
+        Ok(state.read_log_id())
     }
 
     /// Returns a point-in-time [`MaintenanceStatus`] snapshot for this node.
