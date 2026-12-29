@@ -423,6 +423,99 @@ async fn durable_log_tail_beyond_commit_recovers_before_serving_reads() {
 }
 
 #[tokio::test]
+async fn durable_commit_replays_before_local_reads_without_quorum() {
+    use crate::proto::ClusterMember;
+    use crate::raft::log::{Entry, Vote, id};
+    use crate::raft::{bind_tuned_peer_udp_socket, tests::test_tls_material};
+    use crate::storage::wal::WalHardState;
+    use crate::storage::{MvccConfig, MvccEngine, RegionWal, WalLogEntry};
+    use openraft::entry::EntryPayload;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let dir = tempfile::tempdir().unwrap();
+    let members = (1..=3)
+        .map(|id| {
+            (
+                id,
+                ClusterMember {
+                    id,
+                    name: format!("n{id}"),
+                    peer_urls: vec![format!("quic://127.0.0.1:{}", 24000 + id)],
+                    client_urls: Vec::new(),
+                    is_learner: false,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let membership = openraft::Membership::new(vec![BTreeSet::from([1, 2, 3])], members).unwrap();
+    let entries = [
+        EntryPayload::Membership(membership),
+        EntryPayload::Normal(RaftCommand::Put(PutRequest::new(
+            b"a".to_vec(),
+            b"1".to_vec(),
+        ))),
+        EntryPayload::Normal(RaftCommand::Put(PutRequest::new(
+            b"b".to_vec(),
+            b"2".to_vec(),
+        ))),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, payload)| Entry {
+        log_id: id(1, index as u64),
+        payload,
+    })
+    .map(|entry| WalLogEntry {
+        index: entry.log_id.index + 1,
+        term: entry.log_id.leader_id.term,
+        payload: postcard::to_stdvec(&entry.payload).unwrap(),
+    })
+    .collect::<Vec<_>>();
+    {
+        let wal = RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap();
+        wal.append_and_sync(
+            &entries,
+            Some(WalHardState {
+                vote: Some(Vote::new_committed(1, 1)),
+                committed: Some(id(1, 2)),
+                purged: None,
+            }),
+        )
+        .unwrap();
+    }
+    let node = RaftNode::start(
+        RaftConfig {
+            cluster_id: 42,
+            election_timeout_min: Duration::from_secs(60),
+            election_timeout_max: Duration::from_secs(120),
+            ..RaftConfig::default()
+        },
+        Arc::new(RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap()),
+        Arc::new(
+            MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap(),
+        ),
+        Arc::default(),
+        &test_tls_material(),
+        bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let response = node
+        .execute_fast(
+            ChoFastRequest::Range(RangeRequest {
+                serializable: true,
+                ..RangeRequest::point(b"b".to_vec())
+            }),
+            false,
+        )
+        .await;
+    assert!(
+        matches!(response, ChoFastResponse::Range(resp) if resp.count == 1 && resp.kvs[0].value == b"2")
+    );
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn applied_image_at_uncommitted_tail_still_quarantines_startup() {
     use crate::raft::log::{Entry, Vote, id};
     use crate::raft::{bind_tuned_peer_udp_socket, tests::test_tls_material};
