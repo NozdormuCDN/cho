@@ -379,6 +379,21 @@ impl RegionWal {
         self.index.read().entries.first_key_value().map(|(i, _)| *i)
     }
 
+    #[cfg(feature = "raft")]
+    pub(crate) fn stored_bytes(&self, start_index: u64, max_entries: usize) -> Option<usize> {
+        let idx = self.index.read();
+        let mut bytes = 0usize;
+        let mut found = 0usize;
+        for (&index, location) in idx.entries.range(start_index..).take(max_entries) {
+            if index != start_index.checked_add(found as u64)? {
+                return None;
+            }
+            bytes = bytes.checked_add(usize::try_from(location.total_len).ok()?)?;
+            found += 1;
+        }
+        (found == max_entries).then_some(bytes)
+    }
+
     /// Returns `(compacted_index, compacted_term)`.
     #[must_use]
     pub fn compacted_floor(&self) -> (u64, u64) {

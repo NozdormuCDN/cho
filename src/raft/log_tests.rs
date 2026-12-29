@@ -54,6 +54,60 @@ async fn replication_limits_large_entries_without_shortening_application_reads()
     assert_eq!(reader.try_get_log_entries(..).await.unwrap().len(), 3);
 }
 
+#[test]
+fn small_replication_read_completes_without_a_blocking_worker() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = LogStore::open(Arc::new(
+            RegionWal::open(dir.path(), 4096, Arc::default()).unwrap(),
+        ))
+        .unwrap();
+        let (tx, rx) = RaftTypes::oneshot();
+        store
+            .append(
+                [Entry {
+                    log_id: id(1, 0),
+                    payload: EntryPayload::Normal(RaftCommand::Put(PutRequest::new(
+                        b"key".to_vec(),
+                        vec![7; 256],
+                    ))),
+                }],
+                IOFlushed::signal(tx),
+            )
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+        let mut reader = store.get_log_reader().await;
+
+        let (occupied_tx, occupied_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            occupied_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        occupied_rx.recv().unwrap();
+
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), reader.limited_get_log_entries(0, 1))
+                .await;
+
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        let entries = result
+            .expect("small replication read blocked on the blocking pool")
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+    });
+}
+
 #[tokio::test]
 async fn commit_watermark_reuses_the_next_wal_sync() {
     use crate::storage::ChoCongestionController;

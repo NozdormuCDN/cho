@@ -27,6 +27,9 @@ pub(super) type Vote = VoteOf<RaftTypes>;
 
 const QUEUED_BYTES: usize = 32 << 20;
 const QUEUE_DEPTH: usize = 64;
+const SMALL_READ_ENTRIES: u64 = 4;
+const SMALL_READ_BYTES: usize = 64 << 10;
+const REPLICATION_READ_LIMIT: usize = 2 << 20;
 
 pub(super) fn id(term: u64, index: u64) -> LogId {
     LogId::new_term_index(term, index)
@@ -315,34 +318,104 @@ impl Shared {
         } else {
             Vec::new()
         };
-        let pending = p
-            .pending
-            .iter()
-            .flat_map(|batch| batch.iter())
-            .filter(|e| e.index > start && e.index <= end);
-        let mut result = Vec::new();
-        let mut bytes = 0usize;
-        for e in disk.iter().chain(pending) {
-            bytes = bytes.saturating_add(e.payload.len());
-            if !result.is_empty() && bytes > limit {
-                return Ok(result);
-            }
-            if e.index != start + result.len() as u64 + 1 {
-                return Err(io::Error::other("missing log entry"));
-            }
-            result.push(Entry {
-                log_id: id(e.term, e.index - 1),
-                payload: postcard::from_bytes(&e.payload).map_err(io::Error::other)?,
-            });
-            if bytes >= limit {
-                return Ok(result);
-            }
-        }
-        if result.len() as u64 != end - start {
-            return Err(io::Error::other("incomplete log read"));
-        }
-        Ok(result)
+        decode_entries(
+            disk.iter().chain(
+                p.pending
+                    .iter()
+                    .flat_map(|batch| batch.iter())
+                    .filter(|e| e.index > start && e.index <= end),
+            ),
+            start,
+            end,
+            limit,
+        )
     }
+
+    fn try_read_bounded(
+        &self,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> io::Result<Option<Vec<Entry>>> {
+        if end.saturating_sub(start) > SMALL_READ_ENTRIES {
+            return Ok(None);
+        }
+        let p = self.progress.read();
+        p.check()?;
+        let Some(first) = self.wal.first_index().or_else(|| {
+            p.pending
+                .iter()
+                .find_map(|batch| batch.first())
+                .map(|e| e.index)
+        }) else {
+            return Ok(Some(Vec::new()));
+        };
+        let start = start.max(first - 1);
+        let end = end.min(p.accepted.map_or(0, |i| i.index + 1));
+        if start >= end {
+            return Ok(Some(Vec::new()));
+        }
+        let disk_end = end.min(p.flushed.map_or(0, |i| i.index + 1));
+        let pending = || {
+            p.pending
+                .iter()
+                .flat_map(|batch| batch.iter())
+                .filter(|e| e.index > start && e.index <= end)
+        };
+        let mut stored = 0usize;
+        for entry in pending() {
+            stored = stored.saturating_add(entry.payload.len());
+            if stored > SMALL_READ_BYTES {
+                return Ok(None);
+            }
+        }
+        let disk = if disk_end > start {
+            let len = usize::try_from(disk_end - start).map_err(io::Error::other)?;
+            let Some(disk_bytes) = self.wal.stored_bytes(start + 1, len) else {
+                return Ok(None);
+            };
+            stored = stored.saturating_add(disk_bytes);
+            if stored > SMALL_READ_BYTES {
+                return Ok(None);
+            }
+            self.wal
+                .read_range(start + 1, len, limit)
+                .map_err(io::Error::other)?
+        } else {
+            Vec::new()
+        };
+        decode_entries(disk.iter().chain(pending()), start, end, limit).map(Some)
+    }
+}
+
+fn decode_entries<'a>(
+    entries: impl IntoIterator<Item = &'a WalLogEntry>,
+    start: u64,
+    end: u64,
+    limit: usize,
+) -> io::Result<Vec<Entry>> {
+    let mut result = Vec::new();
+    let mut bytes = 0usize;
+    for e in entries {
+        bytes = bytes.saturating_add(e.payload.len());
+        if !result.is_empty() && bytes > limit {
+            return Ok(result);
+        }
+        if e.index != start + result.len() as u64 + 1 {
+            return Err(io::Error::other("missing log entry"));
+        }
+        result.push(Entry {
+            log_id: id(e.term, e.index - 1),
+            payload: postcard::from_bytes(&e.payload).map_err(io::Error::other)?,
+        });
+        if bytes >= limit {
+            return Ok(result);
+        }
+    }
+    if result.len() as u64 != end - start {
+        return Err(io::Error::other("incomplete log read"));
+    }
+    Ok(result)
 }
 
 #[expect(
@@ -371,8 +444,14 @@ impl RaftLogReader<RaftTypes> for Reader {
     }
 
     async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
+        if let Some(entries) = self
+            .0
+            .try_read_bounded(start, end, REPLICATION_READ_LIMIT)?
+        {
+            return Ok(entries);
+        }
         let shared = self.0.clone();
-        tokio::task::spawn_blocking(move || shared.read(start, end, 2 << 20))
+        tokio::task::spawn_blocking(move || shared.read(start, end, REPLICATION_READ_LIMIT))
             .await
             .map_err(io::Error::other)?
     }
