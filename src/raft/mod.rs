@@ -186,15 +186,17 @@ pub(crate) mod tests {
         }
 
         // Subscribe Watch starting from historical revision 2 while writing revision 5 concurrently.
-        let mut sub = node.subscribe_watch_live(WatchCreateRequest {
-            key: b"/k/".to_vec(),
-            range_end: prefix_range_end(b"/k/"),
-            start_revision: 2,
-            progress_notify: false,
-            filters: crate::proto::WatchFilters::default(),
-            prev_kv: true,
-            watch_id: 7,
-        });
+        let mut sub = node
+            .subscribe_watch_live(WatchCreateRequest {
+                key: b"/k/".to_vec(),
+                range_end: prefix_range_end(b"/k/"),
+                start_revision: 2,
+                progress_notify: false,
+                filters: crate::proto::WatchFilters::default(),
+                prev_kv: true,
+                watch_id: 7,
+            })
+            .unwrap();
         let created = tokio::time::timeout(Duration::from_secs(1), sub.rx.recv())
             .await
             .unwrap()

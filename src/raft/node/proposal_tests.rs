@@ -11,7 +11,7 @@ async fn follower_persistence_failures_cannot_acknowledge_votes_or_appends() {
     use openraft::entry::RaftEntry;
     use openraft::raft::{AppendEntriesRequest, VoteRequest};
 
-    for cut in ["vote", "append", "commit"] {
+    for cut in ["vote", "append"] {
         for fault in [IoFault::Write, IoFault::Short(19), IoFault::Sync] {
             let dir = tempfile::tempdir().unwrap();
             let wal =
@@ -40,13 +40,6 @@ async fn follower_persistence_failures_cannot_acknowledge_votes_or_appends() {
                 entries: vec![Entry::new_blank(id(2, 0)); length],
                 leader_commit: commit.then(|| id(2, 0)),
             };
-            if cut != "vote" {
-                node.consensus
-                    .append_entries(req(usize::from(cut == "commit"), false))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            }
             let prior = wal.hard_state();
             *wal.next_io.lock() = Some(fault);
             match cut {
@@ -57,9 +50,6 @@ async fn follower_persistence_failures_cannot_acknowledge_votes_or_appends() {
                         .is_err()
                 ),
                 "append" => assert!(node.consensus.append_entries(req(1, false)).await.is_err()),
-                "commit" => {
-                    let _ = node.consensus.append_entries(req(0, true)).await;
-                }
                 _ => unreachable!(),
             }
             tokio::time::timeout(Duration::from_secs(2), node.stopping())
@@ -72,6 +62,74 @@ async fn follower_persistence_failures_cannot_acknowledge_votes_or_appends() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_commit_waits_for_pending_log_flush_before_apply() {
+    use crate::raft::log::{Entry, Vote, id};
+    use crate::raft::{bind_tuned_peer_udp_socket, tests::test_tls_material};
+    use crate::storage::MvccConfig;
+    use openraft::entry::RaftEntry;
+    use openraft::raft::AppendEntriesRequest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal = Arc::new(RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap());
+    let db = Arc::new(
+        MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap(),
+    );
+    let node = RaftNode::start(
+        RaftConfig {
+            join_as_learner: true,
+            cluster_id: 42,
+            ..RaftConfig::default()
+        },
+        wal.clone(),
+        db.clone(),
+        Arc::default(),
+        &test_tls_material(),
+        bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    *wal.next_io.lock() = Some(IoFault::Pause(barrier.clone()));
+    let consensus = node.consensus.clone();
+    let append = tokio::spawn(async move {
+        consensus
+            .append_entries(AppendEntriesRequest {
+                vote: Vote::new_committed(2, 5),
+                prev_log_id: None,
+                entries: vec![Entry::new_blank(id(2, 0))],
+                leader_commit: None,
+            })
+            .await
+    });
+    barrier.wait();
+    let consensus = node.consensus.clone();
+    let commit = tokio::spawn(async move {
+        consensus
+            .append_entries(AppendEntriesRequest {
+                vote: Vote::new_committed(2, 5),
+                prev_log_id: Some(id(2, 0)),
+                entries: vec![],
+                leader_commit: Some(id(2, 0)),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(db.applied_position(), (0, 0));
+    barrier.wait();
+    assert!(append.await.unwrap().unwrap().is_ok());
+    assert!(commit.await.unwrap().unwrap().is_ok());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while db.applied_position().0 == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.applied_position().0, 1);
+    node.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn proposal_acknowledgement_requires_a_durable_log_and_application() {
     let dir = tempfile::tempdir().unwrap();
@@ -79,6 +137,7 @@ async fn proposal_acknowledgement_requires_a_durable_log_and_application() {
     let barrier = Arc::new(std::sync::Barrier::new(2));
     *node.wal.next_io.lock() = Some(IoFault::Pause(barrier.clone()));
     let worker = node.clone();
+    let applied_before = node.mvcc().applied_position().0;
     let request = tokio::spawn(async move {
         worker
             .propose_command(RaftCommand::Put(PutRequest::new(b"a".to_vec(), vec![1])))
@@ -94,7 +153,7 @@ async fn proposal_acknowledgement_requires_a_durable_log_and_application() {
     barrier.wait();
     assert_eq!(observed, (false, before, 1));
     assert!(matches!(request.await.unwrap(), Ok(AppliedOutcome::Put(_))));
-    assert_eq!(node.mvcc().applied_position().0, before.commit_index() + 1);
+    assert_eq!(node.mvcc().applied_position().0, applied_before + 1);
     node.shutdown().await.unwrap();
 }
 
@@ -156,4 +215,261 @@ async fn a_delayed_read_barrier_cannot_survive_a_term_change() {
     assert!(node.current_term() > term);
     assert!(delayed.await.is_err());
     node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn uncommitted_durable_tail_quarantines_local_reads_until_recovery() {
+    use crate::raft::log::{Entry, id};
+    use crate::raft::{bind_tuned_peer_udp_socket, tests::test_tls_material};
+    use crate::storage::{MvccConfig, WalLogEntry};
+    use openraft::entry::RaftEntry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal = Arc::new(RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap());
+    let entry = Entry::new_blank(id(1, 0));
+    let payload = postcard::to_stdvec(&entry.payload).unwrap();
+    wal.append_and_sync(
+        &[WalLogEntry {
+            index: 1,
+            term: 1,
+            payload,
+        }],
+        None,
+    )
+    .unwrap();
+    let db = Arc::new(
+        MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap(),
+    );
+    let node = RaftNode::start(
+        RaftConfig {
+            join_as_learner: true,
+            cluster_id: 42,
+            ..RaftConfig::default()
+        },
+        wal,
+        db,
+        Arc::default(),
+        &test_tls_material(),
+        bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let read = node
+        .execute_fast(
+            ChoFastRequest::Range(RangeRequest {
+                serializable: true,
+                ..RangeRequest::point(b"k".to_vec())
+            }),
+            false,
+        )
+        .await;
+    assert!(matches!(
+        read,
+        ChoFastResponse::Error(ChoWireError::Unavailable(_))
+    ));
+    assert!(matches!(
+        node.linearizable_or_serializable_range(RangeRequest {
+            serializable: true,
+            ..RangeRequest::point(b"k".to_vec())
+        })
+        .await,
+        Err(ChoWireError::Unavailable(_))
+    ));
+    assert!(matches!(
+        node.subscribe_watch(WatchCreateRequest::default()),
+        Err(ChoWireError::Unavailable(_))
+    ));
+    assert!(matches!(
+        node.export_snapshot_bytes(),
+        Err(ChoWireError::Unavailable(_))
+    ));
+    assert!(matches!(
+        node.execute_fast(ChoFastRequest::Snapshot, false).await,
+        ChoFastResponse::Error(ChoWireError::Unavailable(_))
+    ));
+    assert!(matches!(
+        node.execute_fast(ChoFastRequest::Status, false).await,
+        ChoFastResponse::Status(_)
+    ));
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn clean_shutdown_restarts_ready_without_quorum() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let node = single_node(&dir).await;
+        let _ = node
+            .execute_fast(
+                ChoFastRequest::Put(PutRequest::new(b"k".to_vec(), b"v".to_vec())),
+                false,
+            )
+            .await;
+        node.shutdown().await.unwrap();
+    }
+    let node = single_node(&dir).await;
+    let response = node
+        .execute_fast(
+            ChoFastRequest::Range(RangeRequest {
+                serializable: true,
+                ..RangeRequest::point(b"k".to_vec())
+            }),
+            false,
+        )
+        .await;
+    assert!(
+        matches!(response, ChoFastResponse::Range(resp) if resp.count == 1 && resp.kvs[0].value == b"v")
+    );
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn durable_log_tail_beyond_commit_recovers_before_serving_reads() {
+    use crate::raft::log::{Entry, id};
+    use crate::raft::{bind_tuned_peer_udp_socket, tests::test_tls_material};
+    use crate::storage::{MvccConfig, WalLogEntry};
+    use openraft::entry::EntryPayload;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (term, next) = {
+        let node = single_node(&dir).await;
+        let _ = node
+            .execute_fast(
+                ChoFastRequest::Put(PutRequest::new(b"a".to_vec(), b"1".to_vec())),
+                false,
+            )
+            .await;
+        let term = node.current_term();
+        let (last_index, _) = node.wal.last_index_and_term();
+        node.shutdown().await.unwrap();
+        (term, last_index)
+    };
+    {
+        let wal = RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap();
+        let entry = Entry {
+            log_id: id(term, next),
+            payload: EntryPayload::Normal(RaftCommand::Put(PutRequest::new(
+                b"b".to_vec(),
+                b"2".to_vec(),
+            ))),
+        };
+        wal.append_and_sync(
+            &[WalLogEntry {
+                index: next + 1,
+                term,
+                payload: postcard::to_stdvec(&entry.payload).unwrap(),
+            }],
+            None,
+        )
+        .unwrap();
+    }
+    let node = RaftNode::start(
+        RaftConfig {
+            cluster_id: 42,
+            ..RaftConfig::default()
+        },
+        Arc::new(RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap()),
+        Arc::new(
+            MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap(),
+        ),
+        Arc::default(),
+        &test_tls_material(),
+        bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let ChoFastResponse::Range(response) = node
+                .execute_fast(
+                    ChoFastRequest::Range(RangeRequest {
+                        serializable: true,
+                        ..RangeRequest::point(b"b".to_vec())
+                    }),
+                    false,
+                )
+                .await
+            {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(response.count == 1 && response.kvs[0].value == b"2");
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn applied_image_at_uncommitted_tail_still_quarantines_startup() {
+    use crate::raft::log::{Entry, Vote, id};
+    use crate::raft::{bind_tuned_peer_udp_socket, tests::test_tls_material};
+    use crate::storage::wal::WalHardState;
+    use crate::storage::{MvccConfig, MvccEngine, RegionWal, WalLogEntry};
+    use openraft::entry::RaftEntry;
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let wal = RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap();
+        let entries =
+            [Entry::new_blank(id(1, 0)), Entry::new_blank(id(1, 1))].map(|entry| WalLogEntry {
+                index: entry.log_id.index + 1,
+                term: entry.log_id.leader_id.term,
+                payload: postcard::to_stdvec(&entry.payload).unwrap(),
+            });
+        wal.append_and_sync(
+            &entries,
+            Some(WalHardState {
+                vote: Some(Vote::new_committed(1, 1)),
+                committed: Some(id(1, 0)),
+                purged: None,
+            }),
+        )
+        .unwrap();
+    }
+    {
+        let db =
+            MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap();
+        db.apply_meta_only(2, 1, None).unwrap();
+        assert_eq!(db.flush_durable().unwrap(), 2);
+    }
+
+    let wal = Arc::new(RegionWal::open(dir.path().join("wal"), 4096, Arc::default()).unwrap());
+    let db = Arc::new(
+        MvccEngine::open(MvccConfig::new(dir.path().join("db"), 42), Arc::default()).unwrap(),
+    );
+    assert_eq!(db.applied_position(), (2, 1));
+    assert_eq!(wal.last_index_and_term(), (2, 1));
+    assert_eq!(wal.hard_state().durable_position(), (1, 1));
+    let node = RaftNode::start(
+        RaftConfig {
+            join_as_learner: true,
+            cluster_id: 42,
+            ..RaftConfig::default()
+        },
+        wal,
+        db,
+        Arc::default(),
+        &test_tls_material(),
+        bind_tuned_peer_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        node.execute_fast(
+            ChoFastRequest::Range(RangeRequest {
+                serializable: true,
+                ..RangeRequest::point(b"k".to_vec())
+            }),
+            false,
+        )
+        .await,
+        ChoFastResponse::Error(ChoWireError::Unavailable(_))
+    ));
+    assert!(matches!(
+        node.execute_fast(ChoFastRequest::Status, false).await,
+        ChoFastResponse::Status(_)
+    ));
+    assert!(node.shutdown().await.is_err());
 }

@@ -54,6 +54,167 @@ async fn replication_limits_large_entries_without_shortening_application_reads()
     assert_eq!(reader.try_get_log_entries(..).await.unwrap().len(), 3);
 }
 
+#[tokio::test]
+async fn commit_watermark_reuses_the_next_wal_sync() {
+    use crate::storage::ChoCongestionController;
+    let dir = tempfile::tempdir().unwrap();
+    let congestion = Arc::new(ChoCongestionController::default());
+    let wal = Arc::new(RegionWal::open(dir.path(), 4096, congestion.clone()).unwrap());
+    let mut store = LogStore::open(wal.clone()).unwrap();
+    let start = congestion.io_samples();
+    let (tx, rx) = RaftTypes::oneshot();
+    store
+        .append([Entry::new_blank(id(1, 0))], IOFlushed::signal(tx))
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    assert_eq!(congestion.io_samples(), start + 1);
+    store.save_committed(Some(id(1, 0))).await.unwrap();
+    assert_eq!(congestion.io_samples(), start + 1);
+    assert_eq!(store.read_committed().await.unwrap(), Some(id(1, 0)));
+    assert_eq!(wal.hard_state().committed, None);
+    let (tx, rx) = RaftTypes::oneshot();
+    store
+        .append([Entry::new_blank(id(1, 1))], IOFlushed::signal(tx))
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    assert_eq!(congestion.io_samples(), start + 2);
+    assert_eq!(wal.hard_state().committed, Some(id(1, 0)));
+    store.save_committed(Some(id(1, 1))).await.unwrap();
+    assert_eq!(congestion.io_samples(), start + 2);
+    assert_eq!(store.read_committed().await.unwrap(), Some(id(1, 1)));
+    assert_eq!(wal.hard_state().committed, Some(id(1, 0)));
+    wal.flush_and_sync().unwrap();
+    assert_eq!(congestion.io_samples(), start + 3);
+    assert_eq!(wal.hard_state().committed, Some(id(1, 1)));
+    drop(store);
+    drop(wal);
+    let mut recovered = LogStore::open(Arc::new(
+        RegionWal::open(dir.path(), 4096, Arc::default()).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(recovered.read_committed().await.unwrap(), Some(id(1, 1)));
+}
+
+#[tokio::test]
+async fn commit_waits_for_existing_log_flush_and_blocks_truncation() {
+    use futures_util::FutureExt;
+    let dir = tempfile::tempdir().unwrap();
+    let wal = Arc::new(RegionWal::open(dir.path(), 4096, Arc::default()).unwrap());
+    let mut store = LogStore::open(wal.clone()).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    *wal.next_io.lock() = Some(IoFault::Pause(barrier.clone()));
+    let (tx, rx) = RaftTypes::oneshot();
+    store
+        .append(
+            [Entry::new_blank(id(1, 0)), Entry::new_blank(id(1, 1))],
+            IOFlushed::signal(tx),
+        )
+        .await
+        .unwrap();
+    barrier.wait();
+    let mut committed = Box::pin(store.save_committed(Some(id(1, 1))));
+    assert!(committed.as_mut().now_or_never().is_none());
+    barrier.wait();
+    rx.await.unwrap().unwrap();
+    committed.await.unwrap();
+    assert_eq!(store.read_committed().await.unwrap(), Some(id(1, 1)));
+    assert_eq!(wal.hard_state().committed, None);
+    assert!(store.truncate_after(Some(id(1, 0))).await.is_err());
+    assert_eq!(wal.hard_state().committed, None);
+    let (tx, rx) = RaftTypes::oneshot();
+    store
+        .append([Entry::new_blank(id(1, 2))], IOFlushed::signal(tx))
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    assert_eq!(wal.hard_state().committed, Some(id(1, 1)));
+    assert!(store.truncate_after(Some(id(1, 1))).await.is_ok());
+    assert_eq!(wal.last_index_and_term(), (2, 1));
+}
+
+#[tokio::test]
+async fn commit_validation_and_purge_respect_the_log_watermarks() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = Arc::new(RegionWal::open(dir.path(), 4096, Arc::default()).unwrap());
+    let mut store = LogStore::open(wal.clone()).unwrap();
+    let (tx, rx) = RaftTypes::oneshot();
+    store
+        .append(
+            [Entry::new_blank(id(1, 0)), Entry::new_blank(id(1, 1))],
+            IOFlushed::signal(tx),
+        )
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    assert!(store.save_committed(Some(id(1, 2))).await.is_err());
+    assert!(store.save_committed(Some(id(2, 1))).await.is_err());
+    store.save_committed(Some(id(1, 0))).await.unwrap();
+    assert!(store.truncate_after(None).await.is_err());
+    assert!(store.truncate_after(Some(id(1, 0))).await.is_ok());
+    store.purge(id(1, 0)).await.unwrap();
+    assert_eq!(wal.hard_state().committed, Some(id(1, 0)));
+    assert_eq!(wal.hard_state().purged, Some(id(1, 0)));
+    assert_eq!(wal.last_index_and_term(), (1, 1));
+}
+
+#[tokio::test]
+async fn installed_snapshot_authorizes_purge_ahead_of_saved_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = Arc::new(RegionWal::open(dir.path(), 4096, Arc::default()).unwrap());
+    let mut store = LogStore::open(wal.clone()).unwrap();
+    let (tx, rx) = RaftTypes::oneshot();
+    store
+        .append(
+            [Entry::new_blank(id(1, 0)), Entry::new_blank(id(1, 1))],
+            IOFlushed::signal(tx),
+        )
+        .await
+        .unwrap();
+    rx.await.unwrap().unwrap();
+    store.save_committed(Some(id(1, 0))).await.unwrap();
+    store.purge(id(1, 1)).await.unwrap();
+    assert_eq!(wal.hard_state().committed, Some(id(1, 0)));
+    assert_eq!(wal.hard_state().purged, Some(id(1, 1)));
+    assert_eq!(wal.last_index_and_term(), (2, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flush_completion_only_marks_the_batch_it_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = Arc::new(RegionWal::open(dir.path(), 4096, Arc::default()).unwrap());
+    let mut store = LogStore::open(wal.clone()).unwrap();
+    let first = Arc::new(Barrier::new(2));
+    let second = Arc::new(Barrier::new(2));
+    *wal.next_io.lock() = Some(IoFault::Pause(first.clone()));
+    let (tx1, rx1) = RaftTypes::oneshot();
+    store
+        .append([Entry::new_blank(id(1, 0))], IOFlushed::signal(tx1))
+        .await
+        .unwrap();
+    first.wait();
+    *wal.next_io.lock() = Some(IoFault::Pause(second.clone()));
+    let (tx2, rx2) = RaftTypes::oneshot();
+    store
+        .append([Entry::new_blank(id(1, 1))], IOFlushed::signal(tx2))
+        .await
+        .unwrap();
+    first.wait();
+    rx1.await.unwrap().unwrap();
+    second.wait();
+    assert_eq!(
+        store.progress(),
+        (Some(id(1, 1)), Some(id(1, 1)), Some(id(1, 0)))
+    );
+    second.wait();
+    rx2.await.unwrap().unwrap();
+    assert_eq!(
+        store.progress(),
+        (Some(id(1, 1)), Some(id(1, 1)), Some(id(1, 1)))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_entries_are_readable_before_their_durable_callback() {
     let dir = tempfile::tempdir().unwrap();
@@ -136,7 +297,7 @@ async fn votes_commit_and_purge_survive_rotation_and_suffix_replacement() {
 
 #[tokio::test]
 async fn failed_writes_fence_the_log_and_all_later_decisions() {
-    for cut in ["vote", "leader", "append", "commit", "truncate", "purge"] {
+    for cut in ["vote", "leader", "append", "truncate", "purge"] {
         for fault in [IoFault::Write, IoFault::Short(19), IoFault::Sync] {
             let dir = tempfile::tempdir().unwrap();
             let open = || Arc::new(RegionWal::open(dir.path(), 4096, Arc::default()).unwrap());
@@ -152,6 +313,7 @@ async fn failed_writes_fence_the_log_and_all_later_decisions() {
                 .await
                 .unwrap();
             store.save_committed(Some(id(3, 0))).await.unwrap();
+            wal.flush_and_sync().unwrap();
             if cut == "leader" {
                 store.save_vote(&Vote::new(4, 8)).await.unwrap();
             }
@@ -169,7 +331,6 @@ async fn failed_writes_fence_the_log_and_all_later_decisions() {
                         .unwrap();
                     rx.await.unwrap()
                 }
-                "commit" => store.save_committed(Some(id(3, 1))).await,
                 "truncate" => store.truncate_after(Some(id(3, 0))).await,
                 "purge" => store.purge(id(3, 0)).await,
                 _ => unreachable!(),
@@ -181,9 +342,7 @@ async fn failed_writes_fence_the_log_and_all_later_decisions() {
             drop(wal);
             let mut store = LogStore::open(open()).unwrap();
             let committed = store.read_committed().await.unwrap().unwrap();
-            assert!(
-                committed == id(3, 0) || (uncertain && cut == "commit" && committed == id(3, 1))
-            );
+            assert_eq!(committed, id(3, 0));
             let mut reader = store.get_log_reader().await;
             let saved = reader.read_vote().await.unwrap();
             assert!(
@@ -208,7 +367,7 @@ async fn queued_commit_and_append_share_one_sync_and_one_failure_boundary() {
     for cut in [
         None,
         Some(IoFault::Write),
-        Some(IoFault::Short(33)),
+        Some(IoFault::Short(19)),
         Some(IoFault::Sync),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -239,15 +398,26 @@ async fn queued_commit_and_append_share_one_sync_and_one_failure_boundary() {
         assert_eq!(appended.await.unwrap().is_err(), fail);
         assert_eq!(committed.await.is_err(), fail);
         assert_eq!(congestion.io_samples(), 2);
-        assert_eq!(wal.hard_state().committed, (!fail).then_some(id(1, 1)));
+        assert_eq!(wal.hard_state().committed, None);
         assert_eq!(wal.last_index_and_term().0, if fail { 1 } else { 2 });
+        if !fail {
+            let (third, done) = RaftTypes::oneshot();
+            store
+                .append([Entry::new_blank(id(1, 2))], IOFlushed::signal(third))
+                .await
+                .unwrap();
+            done.await.unwrap().unwrap();
+            assert_eq!(congestion.io_samples(), 3);
+            assert_eq!(wal.hard_state().committed, Some(id(1, 1)));
+        }
         drop(store);
         drop(wal);
         let recovered = RegionWal::open(dir.path(), 4096, Arc::default()).unwrap();
         assert_eq!(
             recovered.hard_state().committed,
-            fully_written.then_some(id(1, 1))
+            (!fail).then_some(id(1, 1))
         );
         assert!(recovered.read_entry(1).unwrap().is_some());
+        assert_eq!(recovered.read_entry(2).unwrap().is_some(), fully_written);
     }
 }

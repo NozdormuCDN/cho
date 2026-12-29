@@ -26,6 +26,7 @@ impl RaftNode {
         command: RaftCommand,
     ) -> Result<AppliedOutcome, ChoWireError> {
         self.ensure_running()?;
+        self.ensure_ready()?;
         let term = self
             .consensus
             .as_leader()
@@ -133,12 +134,20 @@ impl RaftNode {
                 return;
             };
             streams.spawn(async move {
+                let mut exhausted = false;
                 for (sender, _budget) in receivers {
-                    let result = match results.next().await {
-                        Some(Ok(Ok(item))) => item.response,
-                        Some(Ok(Err(err))) => Err(unavailable(err)),
-                        Some(Err(err)) => Err(unavailable(err)),
-                        None => Err(unavailable("Raft proposal outcome unknown")),
+                    let result = if exhausted {
+                        Err(unavailable("Raft proposal outcome unknown"))
+                    } else {
+                        match results.next().await {
+                            Some(Ok(Ok(item))) => item.response,
+                            Some(Ok(Err(err))) => Err(unavailable(err)),
+                            Some(Err(err)) => Err(unavailable(err)),
+                            None => {
+                                exhausted = true;
+                                Err(unavailable("Raft proposal outcome unknown"))
+                            }
+                        }
                     };
                     let _ = sender.send(result);
                 }

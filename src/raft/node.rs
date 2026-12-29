@@ -48,6 +48,7 @@ pub struct RaftNode {
     proposals: mpsc::Sender<Proposal>,
     queued_bytes: Arc<Semaphore>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
+    ready: watch::Sender<bool>,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     failure: Mutex<Option<String>>,
 }
@@ -112,6 +113,10 @@ impl RaftNode {
         let machine = Machine::open(cfg.node_id, mvcc, cfg.watch_broadcast_capacity)?;
         let store = LogStore::open(wal.clone())?;
         let drained = store.drained.clone();
+        let recovery_required = {
+            let (tail, _) = wal.last_index_and_term();
+            tail > wal.hard_state().durable_position().0
+        };
         let consensus = Raft::new(
             cfg.node_id,
             Arc::new(config),
@@ -122,6 +127,7 @@ impl RaftNode {
         .await
         .map_err(unavailable)?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready, _) = watch::channel(false);
         let (proposals, receiver) = mpsc::channel(512);
         let node = Arc::new(Self {
             cfg,
@@ -133,6 +139,7 @@ impl RaftNode {
             congestion,
             proposals,
             shutdown_tx,
+            ready,
             failure: Mutex::default(),
             receiving: tokio::sync::Mutex::default(),
             queued_bytes: Arc::new(Semaphore::new(proposal::QUEUE_BYTES)),
@@ -156,7 +163,31 @@ impl RaftNode {
             tokio::spawn(node.clone().run_lease_and_compaction_loop(shutdown_rx)),
             tokio::spawn(node.clone().monitor()),
         ];
+        if recovery_required {
+            node.bg_tasks
+                .lock()
+                .push(tokio::spawn(node.clone().recover_committed_tail()));
+        } else {
+            node.ready.send_replace(true);
+        }
         Ok(node)
+    }
+
+    async fn recover_committed_tail(self: Arc<Self>) {
+        let recovered = tokio::select! {
+            () = self.stopping() => return,
+            result = self.consensus.wait_for_recovery(None) => result,
+        };
+        match recovered {
+            Ok(_) if !*self.shutdown_tx.borrow() => {
+                self.ready.send_replace(true);
+            }
+            Ok(_) => {}
+            Err(error) if !*self.shutdown_tx.borrow() => {
+                self.halt(format!("Raft recovery stopped: {error}"));
+            }
+            Err(_) => {}
+        }
     }
 
     async fn monitor(self: Arc<Self>) {
@@ -202,6 +233,14 @@ impl RaftNode {
     fn ensure_running(&self) -> Result<(), ChoWireError> {
         if *self.shutdown_tx.borrow() {
             return Err(ChoWireError::Unavailable("node stopping".to_owned()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_ready(&self) -> Result<(), ChoWireError> {
+        self.ensure_running()?;
+        if !*self.ready.borrow() {
+            return Err(unavailable("node recovering committed state"));
         }
         Ok(())
     }
@@ -341,13 +380,19 @@ impl RaftNode {
 
     /// Subscribes a zero-gap watcher on this node's [`WatchHub`].
     #[must_use]
-    pub fn subscribe_watch(&self, req: WatchCreateRequest) -> WatchSubscription {
+    pub fn subscribe_watch(
+        &self,
+        req: WatchCreateRequest,
+    ) -> Result<WatchSubscription, ChoWireError> {
         self.subscribe_watch_with_arc(req, None)
     }
 
     /// Subscribes a zero-gap watcher reading live `current_term` dynamically from `self_arc`.
     #[must_use]
-    pub fn subscribe_watch_live(self: &Arc<Self>, req: WatchCreateRequest) -> WatchSubscription {
+    pub fn subscribe_watch_live(
+        self: &Arc<Self>,
+        req: WatchCreateRequest,
+    ) -> Result<WatchSubscription, ChoWireError> {
         self.subscribe_watch_with_arc(req, Some(Arc::clone(self)))
     }
 
@@ -355,15 +400,17 @@ impl RaftNode {
         &self,
         req: WatchCreateRequest,
         live_node: Option<Arc<Self>>,
-    ) -> WatchSubscription {
+    ) -> Result<WatchSubscription, ChoWireError> {
+        self.ensure_ready()?;
         let fallback_term = self.current_term();
         let term_fn: Arc<dyn Fn() -> u64 + Send + Sync> = match live_node {
             Some(n) => Arc::new(move || n.current_term()),
             None => Arc::new(move || fallback_term),
         };
-        self.machine
+        Ok(self
+            .machine
             .watch_hub
-            .subscribe(req, self.cfg.node_id, term_fn)
+            .subscribe(req, self.cfg.node_id, term_fn))
     }
 
     /// Executes a [`ChoFastRequest`] against this node.
@@ -391,6 +438,9 @@ impl RaftNode {
         forward_if_follower: bool,
     ) -> Result<ChoFastResponse, ChoWireError> {
         self.ensure_running()?;
+        if !matches!(&req, ChoFastRequest::Status) {
+            self.ensure_ready()?;
+        }
         match req {
             ChoFastRequest::Range(r) => {
                 if !r.serializable && !self.is_leader() {
@@ -582,7 +632,7 @@ impl RaftNode {
         self: &Arc<Self>,
         req: RangeRequest,
     ) -> Result<RangeResponse, ChoWireError> {
-        self.ensure_running()?;
+        self.ensure_ready()?;
         req.validate().map_err(|err| err.to_wire_error())?;
         if !req.serializable {
             self.confirm_read_index().await?;
@@ -602,7 +652,7 @@ impl RaftNode {
     /// Returns [`ChoWireError::NotLeader`] or [`ChoWireError::Unavailable`] if leadership cannot
     /// be confirmed.
     pub async fn confirm_read_index(&self) -> Result<u64, ChoWireError> {
-        self.ensure_running()?;
+        self.ensure_ready()?;
         let term = self.current_term();
         let read = self.consensus.ensure_linearizable(ReadPolicy::ReadIndex);
         let barrier = tokio::time::timeout(self.commit_timeout(), read)
@@ -663,6 +713,7 @@ impl RaftNode {
     ///
     /// Returns [`ChoWireError`] on storage or serialization failure.
     pub fn export_snapshot_bytes(&self) -> Result<Vec<u8>, ChoWireError> {
+        self.ensure_ready()?;
         let snap = self
             .machine
             .mvcc

@@ -531,31 +531,57 @@ impl RegionWal {
     }
 
     #[cfg(feature = "raft")]
-    pub(crate) fn commit_through(&self, committed: Option<LogId>) -> Result<(), StorageError> {
+    pub(crate) fn stage_committed(&self, committed: Option<LogId>) -> Result<(), StorageError> {
         self.with_writer(|w| {
-            if let Some(log) = committed {
-                let index = log
-                    .index
-                    .checked_add(1)
-                    .ok_or_else(|| StorageError::Integrity("invalid commit index".to_owned()))?;
-                let term = w
-                    .staged_entries
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.index == index)
-                    .map(|entry| entry.term)
-                    .or_else(|| self.term_of(index));
-                if term != Some(log.leader_id.term) {
-                    return Err(StorageError::Integrity(
-                        "commit does not match the log".to_owned(),
+            let mut state = w.staged_hard_state.unwrap_or_else(|| self.hard_state());
+            let Some(log) = committed else {
+                if state.committed.is_some() {
+                    return Err(StorageError::InvalidArgument(
+                        "conflicting WAL hard state".to_owned(),
+                    ));
+                }
+                return Ok(());
+            };
+            if let Some(previous) = state.committed {
+                if log == previous {
+                    return Ok(());
+                }
+                if log.index <= previous.index {
+                    return Err(StorageError::InvalidArgument(
+                        "conflicting WAL hard state".to_owned(),
                     ));
                 }
             }
-            let mut state = w.staged_hard_state.unwrap_or_else(|| self.hard_state());
-            if state.committed != committed {
-                state.committed = committed;
-                self.stage_locked(w, &[], Some(state))?;
+            let index = log
+                .index
+                .checked_add(1)
+                .ok_or_else(|| StorageError::Integrity("invalid commit index".to_owned()))?;
+            let term = w
+                .staged_entries
+                .iter()
+                .rev()
+                .find(|entry| entry.index == index)
+                .map(|entry| entry.term)
+                .or_else(|| self.term_of(index));
+            if term != Some(log.leader_id.term) {
+                return Err(StorageError::Integrity(
+                    "commit does not match the log".to_owned(),
+                ));
             }
+            state.committed = Some(log);
+            self.stage_locked(w, &[], Some(state))
+        })
+    }
+
+    #[cfg(feature = "raft")]
+    pub(crate) fn persist_vote(&self, vote: openraft::Vote<LeaderId>) -> Result<(), StorageError> {
+        self.with_writer(|w| {
+            let mut state = w.staged_hard_state.unwrap_or_else(|| self.hard_state());
+            if state.vote == Some(vote) {
+                return Ok(());
+            }
+            state.vote = Some(vote);
+            self.stage_locked(w, &[], Some(state))?;
             self.flush_locked(w)
         })
     }

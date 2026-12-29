@@ -76,7 +76,22 @@ async fn serve_unix_connection(raft: Arc<RaftNode>, mut stream: UnixStream) {
 
         match req_opt {
             ChoFastRequest::Watch(create) => {
-                let mut sub = raft.subscribe_watch_live(create);
+                let mut sub = match raft.subscribe_watch_live(create) {
+                    Ok(sub) => sub,
+                    Err(err) => {
+                        if write_fast_frame(
+                            &mut stream,
+                            &ChoFastResponse::Error(err),
+                            DEFAULT_MAX_FAST_FRAME_BYTES,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                };
                 while let Some(item) = sub.rx.recv().await {
                     let is_canceled = item.canceled;
                     if write_fast_frame(
